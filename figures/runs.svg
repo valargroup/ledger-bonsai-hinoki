@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 309" width="960" height="309" role="img" aria-labelledby="title desc">
+<title id="title">Every timed transaction</title><desc id="desc">Measured wall time in seconds   /   Dots are individual runs. Vertical lines mark medians.</desc>
+<rect width="100%" height="100%" rx="14" fill="#f7fafb"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="32.00" y="42.00" fill="#142d41" font-size="26" font-weight="700" text-anchor="start">Every timed transaction</text>
+<text x="32.00" y="70.00" fill="#496175" font-size="17" font-weight="400" text-anchor="start">Measured wall time in seconds   /   Dots are individual runs. Vertical lines mark medians.</text>
+<rect x="243.60" y="97.00" width="1.00" height="154" fill="#d0dee5"/>
+<text x="243.60" y="282.00" fill="#496175" font-size="16" font-weight="400" text-anchor="middle">12.5</text>
+<rect x="411.60" y="97.00" width="1.00" height="154" fill="#d0dee5"/>
+<text x="411.60" y="282.00" fill="#496175" font-size="16" font-weight="400" text-anchor="middle">13.0</text>
+<rect x="579.60" y="97.00" width="1.00" height="154" fill="#d0dee5"/>
+<text x="579.60" y="282.00" fill="#496175" font-size="16" font-weight="400" text-anchor="middle">13.5</text>
+<rect x="747.60" y="97.00" width="1.00" height="154" fill="#d0dee5"/>
+<text x="747.60" y="282.00" fill="#496175" font-size="16" font-weight="400" text-anchor="middle">14.0</text>
+<rect x="915.60" y="97.00" width="1.00" height="154" fill="#d0dee5"/>
+<text x="915.60" y="282.00" fill="#496175" font-size="16" font-weight="400" text-anchor="middle">14.5</text>
+<text x="32.00" y="131.00" fill="#142d41" font-size="17" font-weight="700" text-anchor="start">A   Stable hash</text>
+<text x="32.00" y="154.00" fill="#00796b" font-size="17" font-weight="400" text-anchor="start">13.217 s</text>
+<rect x="483.50" y="101.00" width="2.00" height="60" fill="#142d41"/>
+<circle cx="376.72" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 12.896194 s</title></circle>
+<circle cx="414.96" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.010008 s</title></circle>
+<circle cx="419.08" cy="116" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.022254 s</title></circle>
+<circle cx="460.87" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.146637 s</title></circle>
+<circle cx="463.55" cy="116" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.154620 s</title></circle>
+<circle cx="505.44" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.279281 s</title></circle>
+<circle cx="560.11" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.442004 s</title></circle>
+<circle cx="656.00" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.727368 s</title></circle>
+<circle cx="683.13" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.808128 s</title></circle>
+<circle cx="701.60" cy="131" r="7" fill="#00796b" stroke="white" stroke-width="1"><title>A 13.863081 s</title></circle>
+<text x="32.00" y="217.00" fill="#142d41" font-size="17" font-weight="700" text-anchor="start">B   Blinded link</text>
+<text x="32.00" y="240.00" fill="#3e59a8" font-size="17" font-weight="400" text-anchor="start">13.290 s</text>
+<rect x="508.08" y="187.00" width="2.00" height="60" fill="#142d41"/>
+<circle cx="266.71" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 12.568782 s</title></circle>
+<circle cx="319.78" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 12.726713 s</title></circle>
+<circle cx="375.73" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 12.893239 s</title></circle>
+<circle cx="412.20" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 13.001799 s</title></circle>
+<circle cx="485.81" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 13.220853 s</title></circle>
+<circle cx="532.34" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 13.359355 s</title></circle>
+<circle cx="545.78" cy="202" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 13.399342 s</title></circle>
+<circle cx="568.49" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 13.466922 s</title></circle>
+<circle cx="823.13" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 14.224803 s</title></circle>
+<circle cx="838.20" cy="217" r="7" fill="#3e59a8" stroke="white" stroke-width="1"><title>B 14.269638 s</title></circle>
+</g>
+</svg>

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 302" width="960" height="302" role="img" aria-labelledby="title desc">
+<title id="title">Serialized proof size</title><desc id="desc">Median bytes   /   Excludes the public header and the signature sent to the Mac</desc>
+<rect width="100%" height="100%" rx="14" fill="#f7fafb"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="32.00" y="42.00" fill="#142d41" font-size="26" font-weight="700" text-anchor="start">Serialized proof size</text>
+<text x="32.00" y="70.00" fill="#496175" font-size="17" font-weight="400" text-anchor="start">Median bytes   /   Excludes the public header and the signature sent to the Mac</text>
+<text x="32.00" y="119.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Proof / Bonsai</text>
+<rect x="248.00" y="104.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="104.00" width="445.15" height="18" fill="#3e59a8"/>
+<text x="924.00" y="119.00" fill="#3e59a8" font-size="18" font-weight="700" text-anchor="end">81,762 B</text>
+<text x="32.00" y="158.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Proof / Link only</text>
+<rect x="248.00" y="143.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="143.00" width="326.85" height="18" fill="#00796b"/>
+<text x="924.00" y="158.00" fill="#00796b" font-size="18" font-weight="700" text-anchor="end">60,034 B</text>
+<text x="32.00" y="215.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">B   Proof / Bonsai</text>
+<rect x="248.00" y="200.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="200.00" width="444.63" height="18" fill="#3e59a8"/>
+<text x="924.00" y="215.00" fill="#3e59a8" font-size="18" font-weight="700" text-anchor="end">81,666 B</text>
+<text x="32.00" y="254.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">B   Proof / Link only</text>
+<rect x="248.00" y="239.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="239.00" width="328.72" height="18" fill="#00796b"/>
+<text x="924.00" y="254.00" fill="#00796b" font-size="18" font-weight="700" text-anchor="end">60,378 B</text>
+</g>
+</svg>

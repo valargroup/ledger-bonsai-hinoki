@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 254" width="960" height="254" role="img" aria-labelledby="title desc">
+<title id="title">Fitting the circuit into Hinoki</title><desc id="desc">Binary slots   /   The initial A circuit exceeded its masking budget. Both routed circuits fit.</desc>
+<rect width="100%" height="100%" rx="14" fill="#f7fafb"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="32.00" y="42.00" fill="#142d41" font-size="26" font-weight="700" text-anchor="start">Fitting the circuit into Hinoki</text>
+<text x="32.00" y="70.00" fill="#496175" font-size="17" font-weight="400" text-anchor="start">Binary slots   /   The initial A circuit exceeded its masking budget. Both routed circuits fit.</text>
+<text x="32.00" y="120.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Initial attempt</text>
+<rect x="248.00" y="105.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="105.00" width="484.70" height="18" fill="#496175"/>
+<text x="924.00" y="120.00" fill="#496175" font-size="18" font-weight="700" text-anchor="end">19,783,867</text>
+<text x="32.00" y="170.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Routed chains</text>
+<rect x="248.00" y="155.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="155.00" width="338.08" height="18" fill="#00796b"/>
+<text x="924.00" y="170.00" fill="#00796b" font-size="18" font-weight="700" text-anchor="end">13,799,112</text>
+<text x="32.00" y="220.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">B   Routed chains</text>
+<rect x="248.00" y="205.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="205.00" width="338.34" height="18" fill="#3e59a8"/>
+<text x="924.00" y="220.00" fill="#3e59a8" font-size="18" font-weight="700" text-anchor="end">13,809,784</text>
+</g>
+</svg>

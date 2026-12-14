@@ -1,0 +1,144 @@
+{
+  "A": {
+    "timed_verified": 10,
+    "timed_controls": 10,
+    "full": {
+      "prove_ns": {
+        "min": 1234142167,
+        "median": 1292251250.5,
+        "max": 1489953334
+      },
+      "verify_ns": {
+        "min": 423720750,
+        "median": 430464853.5,
+        "max": 515769042
+      },
+      "proof_bytes": {
+        "min": 81074,
+        "median": 81762.0,
+        "max": 81938
+      },
+      "signing_stream_ns": {
+        "min": 11135062250,
+        "median": 11486419000.0,
+        "max": 12126043042
+      },
+      "estimated_compute_ns": {
+        "min": 10831745000,
+        "median": 11180498458.0,
+        "max": 11819165292
+      },
+      "control_ns": {
+        "min": 300912625,
+        "median": 306284667.0,
+        "max": 311412583
+      },
+      "end_to_end_ns": {
+        "min": 12896193916,
+        "median": 13216950583.5,
+        "max": 13863081042
+      }
+    },
+    "control": {
+      "prove_ns": {
+        "min": 44186709,
+        "median": 46575125.0,
+        "max": 48956583
+      },
+      "verify_ns": {
+        "min": 5230792,
+        "median": 5534667.0,
+        "max": 5694416
+      },
+      "proof_bytes": {
+        "min": 59522,
+        "median": 60034.0,
+        "max": 60706
+      }
+    },
+    "difference_of_medians": {
+      "prove_ns": 1245676125.5,
+      "verify_ns": 424930186.5,
+      "proof_bytes": 21728.0
+    },
+    "memory_sample": {
+      "bss_bytes": 2852,
+      "peak_stack": 9576,
+      "headroom": 28528,
+      "peak_ram": 12428,
+      "setup_total_ns": 14361055875,
+      "prover_setup_ns": 21147052292
+    }
+  },
+  "B": {
+    "timed_verified": 10,
+    "timed_controls": 10,
+    "full": {
+      "prove_ns": {
+        "min": 1247504708,
+        "median": 1278653437.0,
+        "max": 1691049292
+      },
+      "verify_ns": {
+        "min": 428003625,
+        "median": 438966312.5,
+        "max": 504523708
+      },
+      "proof_bytes": {
+        "min": 81074,
+        "median": 81666.0,
+        "max": 82034
+      },
+      "signing_stream_ns": {
+        "min": 10878822292,
+        "median": 11535382458.0,
+        "max": 12516950375
+      },
+      "estimated_compute_ns": {
+        "min": 10570916167,
+        "median": 11227158103.5,
+        "max": 12205552125
+      },
+      "control_ns": {
+        "min": 306995250,
+        "median": 311655437.5,
+        "max": 316570375
+      },
+      "end_to_end_ns": {
+        "min": 12568781500,
+        "median": 13290104208.0,
+        "max": 14269638250
+      }
+    },
+    "control": {
+      "prove_ns": {
+        "min": 44492333,
+        "median": 46797875.0,
+        "max": 50544750
+      },
+      "verify_ns": {
+        "min": 5529583,
+        "median": 5836541.5,
+        "max": 6028000
+      },
+      "proof_bytes": {
+        "min": 59434,
+        "median": 60378.0,
+        "max": 60586
+      }
+    },
+    "difference_of_medians": {
+      "prove_ns": 1231855562.0,
+      "verify_ns": 433129771.0,
+      "proof_bytes": 21288.0
+    },
+    "memory_sample": {
+      "bss_bytes": 2852,
+      "peak_stack": 9576,
+      "headroom": 28528,
+      "peak_ram": 12428,
+      "setup_total_ns": 14361055875,
+      "prover_setup_ns": 20978133333
+    }
+  }
+}
