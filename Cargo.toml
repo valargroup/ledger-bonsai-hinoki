@@ -1,0 +1,18 @@
+[package]
+name = "ledger-bonsai-hinoki"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+zpq-blake2-160 = { version = "=0.4.0", default-features = false }
+blake3 = "1.8"
+halo2_proofs = { git = "https://github.com/zcash/halo2.git", rev = "7a4b076f70ba0845e1febeef48be36ee0cd924a6", default-features = false, features = ["unstable-hinoki"] }
+pasta_curves = { version = "0.6.4", default-features = false }
+
+[dev-dependencies]
+zpq-blake2-160 = "=0.4.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"

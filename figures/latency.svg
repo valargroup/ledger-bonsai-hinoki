@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 336" width="960" height="336" role="img" aria-labelledby="title desc">
+<title id="title">Signing takes most of the time</title><desc id="desc">Mean time per transaction in seconds   /   10 physical runs per mode, after setup and warm-up</desc>
+<rect width="100%" height="100%" rx="14" fill="#f7fafb"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="32.00" y="42.00" fill="#142d41" font-size="26" font-weight="700" text-anchor="start">Signing takes most of the time</text>
+<text x="32.00" y="70.00" fill="#496175" font-size="17" font-weight="400" text-anchor="start">Mean time per transaction in seconds   /   10 physical runs per mode, after setup and warm-up</text>
+<rect x="35.00" y="102.00" width="12.00" height="12" fill="#00796b"/>
+<text x="56.00" y="114.00" fill="#142d41" font-size="16" font-weight="400" text-anchor="start">Sign + exchange</text>
+<rect x="262.00" y="102.00" width="12.00" height="12" fill="#3e59a8"/>
+<text x="283.00" y="114.00" fill="#142d41" font-size="16" font-weight="400" text-anchor="start">Prove</text>
+<rect x="489.00" y="102.00" width="12.00" height="12" fill="#b96120"/>
+<text x="510.00" y="114.00" fill="#142d41" font-size="16" font-weight="400" text-anchor="start">Verify</text>
+<rect x="716.00" y="102.00" width="12.00" height="12" fill="#496175"/>
+<text x="737.00" y="114.00" fill="#142d41" font-size="16" font-weight="400" text-anchor="start">Other host work</text>
+<text x="32.00" y="167.00" fill="#142d41" font-size="17" font-weight="700" text-anchor="start">A   Stable hash</text>
+<rect x="188.00" y="145.00" width="533.00" height="34" fill="#00796b"/>
+<rect x="721.00" y="145.00" width="59.88" height="34" fill="#3e59a8"/>
+<rect x="780.88" y="145.00" width="20.25" height="34" fill="#b96120"/>
+<rect x="801.13" y="145.00" width="0.27" height="34" fill="#496175"/>
+<text x="924.00" y="168.00" fill="#142d41" font-size="20" font-weight="700" text-anchor="end">13.335 s</text>
+<text x="188.00" y="204.00" fill="#496175" font-size="16" font-weight="400" text-anchor="start">11.587 s     +     1.302 s     +     0.440 s     +     0.006 s</text>
+<text x="32.00" y="260.00" fill="#142d41" font-size="17" font-weight="700" text-anchor="start">B   Blinded link</text>
+<rect x="188.00" y="238.00" width="530.89" height="34" fill="#00796b"/>
+<rect x="718.89" y="238.00" width="60.65" height="34" fill="#3e59a8"/>
+<rect x="779.54" y="238.00" width="20.62" height="34" fill="#b96120"/>
+<rect x="800.16" y="238.00" width="0.25" height="34" fill="#496175"/>
+<text x="924.00" y="261.00" fill="#142d41" font-size="20" font-weight="700" text-anchor="end">13.313 s</text>
+<text x="188.00" y="297.00" fill="#496175" font-size="16" font-weight="400" text-anchor="start">11.541 s     +     1.319 s     +     0.448 s     +     0.005 s</text>
+</g>
+</svg>

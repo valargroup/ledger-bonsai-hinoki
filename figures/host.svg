@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 508" width="960" height="508" role="img" aria-labelledby="title desc">
+<title id="title">What does the signature check add?</title><desc id="desc">Median Mac time in milliseconds   /   Shared scale, 10 timed runs for each bar</desc>
+<rect width="100%" height="100%" rx="14" fill="#f7fafb"/>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="32.00" y="42.00" fill="#142d41" font-size="26" font-weight="700" text-anchor="start">What does the signature check add?</text>
+<text x="32.00" y="70.00" fill="#496175" font-size="17" font-weight="400" text-anchor="start">Median Mac time in milliseconds   /   Shared scale, 10 timed runs for each bar</text>
+<text x="32.00" y="119.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Prove / Bonsai</text>
+<rect x="248.00" y="104.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="104.00" width="452.29" height="18" fill="#3e59a8"/>
+<text x="924.00" y="119.00" fill="#3e59a8" font-size="18" font-weight="700" text-anchor="end">1,292.3 ms</text>
+<text x="32.00" y="158.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Prove / Link only</text>
+<rect x="248.00" y="143.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="143.00" width="16.30" height="18" fill="#00796b"/>
+<text x="924.00" y="158.00" fill="#00796b" font-size="18" font-weight="700" text-anchor="end">46.6 ms</text>
+<text x="32.00" y="215.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">B   Prove / Bonsai</text>
+<rect x="248.00" y="200.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="200.00" width="447.53" height="18" fill="#3e59a8"/>
+<text x="924.00" y="215.00" fill="#3e59a8" font-size="18" font-weight="700" text-anchor="end">1,278.7 ms</text>
+<text x="32.00" y="254.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">B   Prove / Link only</text>
+<rect x="248.00" y="239.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="239.00" width="16.38" height="18" fill="#00796b"/>
+<text x="924.00" y="254.00" fill="#00796b" font-size="18" font-weight="700" text-anchor="end">46.8 ms</text>
+<text x="32.00" y="327.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Verify / Bonsai</text>
+<rect x="248.00" y="312.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="312.00" width="150.66" height="18" fill="#3e59a8"/>
+<text x="924.00" y="327.00" fill="#3e59a8" font-size="18" font-weight="700" text-anchor="end">430.5 ms</text>
+<text x="32.00" y="366.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">A   Verify / Link only</text>
+<rect x="248.00" y="351.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="351.00" width="1.94" height="18" fill="#00796b"/>
+<text x="924.00" y="366.00" fill="#00796b" font-size="18" font-weight="700" text-anchor="end">5.5 ms</text>
+<text x="32.00" y="423.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">B   Verify / Bonsai</text>
+<rect x="248.00" y="408.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="408.00" width="153.64" height="18" fill="#3e59a8"/>
+<text x="924.00" y="423.00" fill="#3e59a8" font-size="18" font-weight="700" text-anchor="end">439.0 ms</text>
+<text x="32.00" y="462.00" fill="#142d41" font-size="17" font-weight="400" text-anchor="start">B   Verify / Link only</text>
+<rect x="248.00" y="447.00" width="490.00" height="18" fill="#e7eff3"/>
+<rect x="248.00" y="447.00" width="2.04" height="18" fill="#00796b"/>
+<text x="924.00" y="462.00" fill="#00796b" font-size="18" font-weight="700" text-anchor="end">5.8 ms</text>
+</g>
+</svg>

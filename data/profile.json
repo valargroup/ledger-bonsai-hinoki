@@ -1,0 +1,17 @@
+{
+  "captured": "2026-12-14",
+  "host": "Apple M4 Max, 128 GiB, macOS, arm64",
+  "rust": "1.98.1",
+  "measured_host_sha256": "0a7a07b64303a02bb620d9090bb3ae534fb5e67ecf2aa898b4c667605c514be1",
+  "app": "Bonsai Bench 0.1.0",
+  "device": "Ledger Nano S Plus",
+  "firmware": "1.7.0",
+  "app_hash": "1e0cf7d1220c46ae7ddbed05c6d0c91a845fa284888cf8037b7d322cd965c779",
+  "elf_sha256": "f688cca37d6ec26037c209fc9940ea06d5c4462e0917c272b449afcb5d9813a7",
+  "signer_revision": "e55081f0b7f440b595fa4fb941e9f80a95caa171",
+  "halo2_revision": "7a4b076f70ba0845e1febeef48be36ee0cd924a6",
+  "native_verifier": "zpq-blake2-160 0.4.0",
+  "binary_slots": {"A": 13799112, "B": 13809784},
+  "initial_A_slots": 19783867,
+  "initial_A_status": "Exceeded mask budget in the initial profile. No timed proof."
+}

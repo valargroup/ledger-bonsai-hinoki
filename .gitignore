@@ -1,0 +1,7 @@
+target/
+device/glyphs/
+__pycache__/
+.venv/
+.DS_Store
+/runs/
+.env*
