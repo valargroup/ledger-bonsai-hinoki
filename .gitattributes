@@ -1,2 +1,5 @@
 data/*.csv -text whitespace=cr-at-eol
 fixtures/*.proof binary
+
+# An empty context line in a unified diff is a single space.
+integrated/*.patch whitespace=-blank-at-eol

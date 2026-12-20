@@ -1,5 +1,11 @@
 # Bonsai inside Hinoki
 
+## 2×2 benchmark
+
+[Bonsai 397 inside a full Recovery proof](integrated/README.md) verified in **142 ms** on one M4 Max worker, down from **246 ms**. The prepared verifier retained **127 MiB**, down from **397 MiB**. [Measurements and controls](data/hinoki-397/README.md) use synthetic signatures generated on the host.
+
+## Physical Ledger experiment
+
 **A Ledger Nano S Plus signed 20 synthetic transaction digests. A Mac proved and verified all 20 signatures inside Hinoki.** With the public key hidden from the proof verifier, the median wait was **13.29 seconds**. Signing and exchanging data with the Nano took **11.54 seconds** of that time.
 
 [Reproduce the experiment](REPRODUCE.md) · [Physical runs](data/physical.csv) · [Control runs](data/control.csv) · [Circuit](src/relation/bonsai.rs) · [Measurement details](data/README.md)

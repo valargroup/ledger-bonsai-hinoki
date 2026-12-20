@@ -1,0 +1,30 @@
+
+running 1 test
+test circuit::recovery::proof::joined::compare_derived ... single,2,multicore_off,projection_workers=1
+recovery_only
+layout,3702958,1301396,30307,17
+capacity,17,30307,237,2032,1926,2048
+digest,base,[70, 7a, cb, fe, 96, 7d, 6a, 50, da, 45, bd, c7, 5f, 9a, e3, d3, 51, 49, 84, 75, 3a, a8, 1f, 41, 30, d5, 69, a4, 06, 39, 23, f8]
+size,base,2,16,3702958,1301396,30307,131072,622132215
+prove,base,0,573.032541,80774
+prove,base,1,541.614500,81862
+prove,base,2,567.995542,81798
+prove,base,3,550.642583,81062
+prove,base,4,531.247250,81382
+prove,base,5,592.100791,81446
+specialized,0
+plan blocks=14 unique_pages=22370 code_bytes=162839252 imports=0 levels=1 gates=1049872 derived=650612 build_ms=190.85
+cache,base,163778808,191.0746
+checks,base,1,ok
+verify,base,1,trimmed,1,72.540959,32394292
+scratch,base,1,trimmed,1,33638810
+verify,base,1,trimmed,2,72.171375,32146458
+scratch,base,1,trimmed,2,33638746
+verify,base,1,trimmed,3,73.898459,33135125
+scratch,base,1,trimmed,3,33638010
+verify,base,1,trimmed,4,72.136500,32093458
+verify,base,1,trimmed,5,71.880625,31969500
+heap,base,118160342,164466656,163778808,97018932,184920218
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 213 filtered out; finished in 12.53s

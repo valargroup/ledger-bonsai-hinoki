@@ -1,0 +1,177 @@
+--- a/halo2/halo2_gadgets/src/utilities/binary_arx.rs
++++ b/halo2/halo2_gadgets/src/utilities/binary_arx.rs
+@@ -136,13 +136,34 @@
+     y: &Word<N>,
+     rotations: [usize; 4],
+ ) -> Result<(), &'static str> {
++    let fold = std::env::var_os("FOLD_RECOVERY").is_some();
+     state[a] = add_three(circuit, &state[a], &state[b], x)?;
+     state[d] = xor_rotated_right(&state[d], &state[a], rotations[0])?;
++    if fold {
++        for wire in &mut state[d] {
++            *wire = circuit.derive(core::mem::take(wire))?;
++        }
++    }
+     state[c] = add(circuit, &state[c], &state[d])?;
+     state[b] = xor_rotated_right(&state[b], &state[c], rotations[1])?;
++    if fold {
++        for wire in &mut state[b] {
++            *wire = circuit.derive(core::mem::take(wire))?;
++        }
++    }
+     state[a] = add_three(circuit, &state[a], &state[b], y)?;
+     state[d] = xor_rotated_right(&state[d], &state[a], rotations[2])?;
++    if fold {
++        for wire in &mut state[d] {
++            *wire = circuit.derive(core::mem::take(wire))?;
++        }
++    }
+     state[c] = add(circuit, &state[c], &state[d])?;
+     state[b] = xor_rotated_right(&state[b], &state[c], rotations[3])?;
++    if fold {
++        for wire in &mut state[b] {
++            *wire = circuit.derive(core::mem::take(wire))?;
++        }
++    }
+     Ok(())
+ }
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/layout.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/circuit/layout.rs
+@@ -19,7 +19,7 @@
+     Cell(Cell),
+ }
+ 
+-#[derive(Debug)]
++#[derive(Debug, Clone)]
+ pub enum Expr {
+     Atom(Atom),
+     Neg(Box<Self>),
+@@ -907,3 +907,91 @@
+         }
+     }
+ }
++impl Expr {
++    // Collect coefficients only on additive paths. Any occurrence beneath
++    // multiplication makes that cell ineligible as a pivot for this equation.
++    fn pivots(&self, factor: Fp, linear: &mut BTreeMap<Cell, Fp>, blocked: &mut BTreeSet<Cell>) {
++        match self {
++            Self::Atom(Atom::Cell(c)) => *linear.entry(*c).or_insert(Fp::ZERO) += factor,
++            Self::Atom(Atom::Const(_)) => {}
++            Self::Scale(n, x) => x.pivots(factor * n, linear, blocked),
++            Self::Neg(x) => x.pivots(-factor, linear, blocked),
++            Self::Add(x, y) => {
++                x.pivots(factor, linear, blocked);
++                y.pivots(factor, linear, blocked);
++            }
++            Self::Mul(..) => self.visit_cells(&mut |c| {
++                blocked.insert(c);
++            }),
++        }
++    }
++
++    fn replace_full_width(&mut self, defs: &BTreeMap<Cell, Expr>) {
++        match self {
++            Self::Atom(Atom::Cell(c)) => {
++                if let Some(expr) = defs.get(c) {
++                    *self = expr.clone();
++                }
++            }
++            Self::Atom(Atom::Const(_)) => {}
++            Self::Scale(_, x) | Self::Neg(x) => x.replace_full_width(defs),
++            Self::Add(x, y) | Self::Mul(x, y) => {
++                x.replace_full_width(defs);
++                y.replace_full_width(defs);
++            }
++        }
++    }
++}
++impl Layout {
++    pub(super) fn inline_full_width(&mut self, pinned: &BTreeSet<Cell>) {
++        let mut fixed = pinned.clone();
++        for table in &self.lookups {
++            for e in table.inputs.iter().flatten() {
++                e.visit_cells(&mut |c| {
++                    fixed.insert(c);
++                });
++            }
++        }
++        let mut uses = BTreeMap::new();
++        for (_, g) in &self.gates {
++            g.visit_cells(&mut |c| *uses.entry(c).or_insert(0usize) += 1);
++        }
++        let mut defs = BTreeMap::new();
++        self.gates.retain(|(_, g)| {
++            let mut cells = Vec::new();
++            g.visit_cells(&mut |c| cells.push(c));
++            if cells.len() > 12 || cells.iter().any(|c| defs.contains_key(c)) {
++                return true;
++            }
++            let mut linear = BTreeMap::new();
++            let mut blocked = BTreeSet::new();
++            g.pivots(Fp::ONE, &mut linear, &mut blocked);
++            let Some((pivot, coefficient)) = linear
++                .into_iter()
++                .filter(|(c, w)| {
++                    (*c as usize) < self.advice_len
++                        && self.widths[*c as usize] == Fp::NUM_BITS as u8
++                        && *w != Fp::ZERO
++                        && !fixed.contains(c)
++                        && !blocked.contains(c)
++                        && uses[c] <= 5
++                })
++                .min_by_key(|(c, _)| (uses[c], *c))
++            else {
++                return true;
++            };
++            // Over the field, k*x + rest = 0 uniquely defines x = -rest/k.
++            // No other eliminated variable may occur in this definition.
++            let mut rest = g.clone();
++            rest.replace_full_width(&BTreeMap::from([(pivot, Expr::constant(Fp::ZERO))]));
++            fixed.extend(cells);
++            defs.insert(pivot, Expr::scale(rest, -coefficient.invert().unwrap()));
++            false
++        });
++        eprintln!("inline_count,{}", defs.len());
++        for (_, g) in &mut self.gates {
++            g.replace_full_width(&defs);
++            g.visit_cells(&mut |c| assert!(!defs.contains_key(&c)));
++        }
++    }
++}
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs
+@@ -504,6 +504,19 @@
+                     Atom::Const(_) => None,
+                 },
+             ));
++        }
++        if eliminate_linear_advice {
++            let pinned = bindings
++                .iter()
++                .filter_map(|&(_, _, a)| match a {
++                    Atom::Cell(c) => Some(c),
++                    _ => None,
++                })
++                .collect();
++            let passes = std::env::var("PASSES").map_or(0, |s| s.parse::<usize>().unwrap());
++            for _ in 0..passes {
++                layout.inline_full_width(&pinned);
++            }
+         }
+         let tables: Vec<_> = layout.lookups.iter().map(indexed_table).collect();
+         let mut c = Compiler {
+--- a/halo2/halo2_proofs/src/plonk/hinoki/proof/keygen.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/proof/keygen.rs
+@@ -129,7 +129,11 @@
+     }
+ 
+     fn witness_shape(bits: usize, profile: OpeningProfile<'_>) -> Result<Shape, &'static str> {
+-        let log = arity(bits).max(20);
++        let log = arity(bits).max(match std::env::var("CONTROL").as_deref() {
++            Ok("23") => 23,
++            Ok("24") => 24,
++            _ => 20,
++        });
+         let log_rows = profile
+             .row_log
+             .unwrap_or_else(|| (log.div_ceil(2).max(16) + 2).min(log - 1));

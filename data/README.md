@@ -1,5 +1,9 @@
 # How to read the evidence
 
+For the separate host-only 2×2 experiment, see [Bonsai 397 measurements](hinoki-397/README.md) and the [summary CSV](hinoki-397/summary.csv).
+
+## Physical Ledger samples
+
 The archive captures one Nano S Plus session with one synthetic key. All digests are random 32-byte test values. The [profile](profile.json) records the original build identifiers. The [checksums](../SHA256SUMS) cover the input files and separate replay examples. They detect file changes and do not attest to the hardware.
 
 | File | Contents | Included in timing statistics |
