@@ -1,0 +1,16 @@
+[profile.release]
+opt-level = 'z'
+lto = true
+
+# Uncomment the line below to generate a map file
+# rustflags = ["-Clink-args=-Map=app.map"]
+
+[unstable]
+build-std = ["core", "alloc"]
+build-std-features = ["compiler-builtins-mem"]
+
+# The SDK reserves HEAP_SIZE bytes of RAM for the heap (default 8192); the rest of the
+# app's RAM after its globals is stack. The benchmark allocates nothing itself, so keep
+# the heap at the minimum the SDK allows and give the stack everything else.
+[env]
+HEAP_SIZE = "2048"

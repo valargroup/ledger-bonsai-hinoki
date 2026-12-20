@@ -1,0 +1,4 @@
+/device/glyphs/
+*.bin
+!fixtures/pruned.bin
+!fixtures/unpruned.bin

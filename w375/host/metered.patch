@@ -1,0 +1,12 @@
+--- a/orchard/src/circuit/recovery/proof/joined.rs
++++ b/orchard/src/circuit/recovery/proof/joined.rs
+@@ -623,6 +623,9 @@
+         if round == 0 { out[4]=elapsed; }
+         println!("round,{round},{elapsed:.6},{projection:.6},{:.6},{:.6},{}",out[0],out[26],out[20]);
+     }
++    let live=meter::live();
++    let scratch=meter::transient_bytes(||assert!(verify(k,&intended,proof)));
++    println!("verifier_heap,{live},{scratch},{}",live+scratch);
+     let mut bad=proof.to_vec();
+     *bad.last_mut().unwrap()^=1;
+     let mut other_digest=intended.clone();

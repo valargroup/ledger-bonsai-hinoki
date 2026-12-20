@@ -1,0 +1,21 @@
+[package]
+name = "bonsai-375"
+version = "0.1.1"
+edition = "2021"
+publish = false
+
+[dependencies]
+zeroize = { version = "=1.9.1", default-features = false }
+ledger_device_sdk = { version = "=1.42.2", features = ["io_new", "nano_nbgl"] }
+ledger_secure_sdk_sys = "=1.18.0"
+
+[build-dependencies]
+gif = "0.14"
+png = "0.18"
+
+[package.metadata.ledger]
+curve = ["secp256k1"]
+flags = "0"
+path = ["44'/1'"]
+name = "Bonsai 375 Test"
+nanosplus = { icon = "icons/crab_14x14.gif" }

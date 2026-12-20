@@ -1,0 +1,29 @@
+Metric,W366,W375,Change (%)
+Compressions,366,375,2.459
+Signature circuit (bits),6233863,6375662,2.275
+BLAKE2-only committed words,81530,82638,1.359
+Ledger setup (s),48.3504,24.3637,-49.61
+Ledger signing excluding review (s),12.574,7.148,-43.153
+Signature (B),9008,9134,1.399
+Signing stack (B),7736,7680,-0.724
+Bundled key data (MiB),12.5851,12.7817,1.562
+iPhone disk cache (MiB),101.99,105.5099,3.451
+iPhone setup on first run (ms),737.7087,651.1364,-11.735
+iPhone cache write on first run (ms),264.145,135.3419,-48.762
+iPhone setup from disk (ms),479.2771,463.195,-3.356
+iPhone proving on first run (ms),1589.7313,1507.3234,-5.184
+iPhone proving on cached run (ms),1674.6078,1686.0442,0.683
+iPhone setup plus proving on first run (ms),2329.9009,2159.0252,-7.334
+iPhone setup plus proving on cached run (ms),2154.5193,2149.8668,-0.216
+iPhone proving heap (MiB),350.0371,357.3486,2.089
+iPhone process peak (MiB),667.0334,707.1585,6.015
+Phone proof 1 (B),81420,81324,-0.118
+Phone proof 2 (B),81740,81356,-0.47
+Mac verifier setup median (ms),421.7743,420.9675,-0.191
+Mac first verification median (ms),121.0846,121.2502,0.137
+"Mac warm verification median, interleaved (ms)",109.1016,106.875,-2.041
+"Mac warm verification median, original (ms)",104.2575,144.0032,38.123
+Mac verification temporary heap (MiB),139.8368,145.9692,4.385
+Mac verification total heap (MiB),277.5359,288.5799,3.979
+Mac peak process footprint (MiB),432.782,477.0477,10.228
+Estimated processing with cached phone key and warm Mac (s),14.8376,9.4047,-36.616

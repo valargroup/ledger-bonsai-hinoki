@@ -1,0 +1,596 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -651,6 +651,9 @@
+ [[package]]
+ name = "meter"
+ version = "0.1.0"
++dependencies = [
++ "libc",
++]
+ 
+ [[package]]
+ name = "nonempty"
+--- a/halo2/halo2_proofs/src/plonk/hinoki/batch.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/batch.rs
+@@ -244,6 +244,43 @@
+         Self { blocks, levels }
+     }
+ 
++    /// Place completed block outputs directly in the prover's row buffers.
++    /// Witness imports can arrive before their owner, so all writes accumulate.
++    pub(super) fn project_into(
++        &self,
++        gate_w: impl Fn(usize) -> F,
++        product_w: impl Fn(usize) -> F,
++        eta: F,
++        mut add: impl FnMut(usize, F),
++    ) -> F {
++        let mut scratch = Vec::new();
++        let mut pending = vec![Vec::<(u32, F)>::new(); self.blocks.len()];
++        let mut target = F::ZERO;
++        for &index in self.levels.iter().flatten() {
++            let block = &self.blocks[index];
++            let base = 1 + block.slots.len();
++            let end = base + block.derived.len();
++            scratch.clear();
++            scratch.resize(end + block.imports.len(), F::ZERO);
++            for (offset, weight) in std::mem::take(&mut pending[index]) {
++                scratch[base + offset as usize] += weight;
++            }
++            block.evaluate(&mut scratch, &gate_w, &product_w, eta);
++            target += scratch[0];
++            for (slot, &weight) in block.slots.clone().zip(&scratch[1..base]) {
++                add(slot, weight);
++            }
++            for (&import, &weight) in block.imports.iter().zip(&scratch[end..]) {
++                match import {
++                    Import::Witness(slot) => add(slot as usize, weight),
++                    Import::Derived { block, offset } => pending[block as usize].push((offset, weight)),
++                }
++            }
++        }
++        debug_assert!(pending.iter().all(Vec::is_empty));
++        target
++    }
++
+     pub(super) fn run(
+         &self,
+         c: &BinaryCircuit,
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/binary_circuit/forward.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/circuit/binary_circuit/forward.rs
+@@ -1,6 +1,8 @@
+ //! A read-only forward program for the lab. The verifier already has the
+ //! reverse projection plan. Neither program contains a transaction witness.
+-use super::{BinaryCircuit,Wire};
++use super::BinaryCircuit;
++#[cfg(not(target_os="ios"))]
++use super::Wire;
+ use std::io::{Read,BufReader};
+ #[cfg(not(target_os="ios"))]
+ use std::io::Write;
+@@ -9,6 +11,7 @@
+ pub(in crate::plonk::hinoki) struct Program {
+     stream: std::sync::Arc<Vec<u8>>,
+     derived: usize,
++    flags: std::sync::Arc<[u8]>,
+ }
+ 
+ type Res<T>=Result<T,&'static str>;
+@@ -86,18 +89,27 @@
+             return Err("program shape")
+         }
+         let (flags,stream)=input.split_at_checked(gates.div_ceil(8)).ok_or("program flags")?;
+-        let mut ids=Vec::with_capacity(products);
+-        for (i,&byte) in flags.iter().enumerate(){
+-            let mut active=byte;
+-            while active!=0 {
+-                ids.push((i as u32)*8+active.trailing_zeros());
+-                active&=active-1;
++        let count:usize=flags.iter().map(|b|b.count_ones() as usize).sum();
++        let invalid_tail = gates%8 != 0 && flags.last().is_some_and(|b| *b >> (gates%8) != 0);
++        if count!=products || invalid_tail || stream.is_empty(){return Err("product gates")}
++        self.forward=Some(Program{stream:std::sync::Arc::new(stream.to_vec()),derived,flags:flags.into()});
++        Ok(())
++    }
++    // Expand product gate indices only while folding products. The forward
++    // evaluator below walks gates in order and can read their flags directly.
++    pub(in crate::plonk::hinoki) fn product_indices(&self) -> std::borrow::Cow<'_, [u32]> {
++        let Some(program) = &self.forward else {
++            return std::borrow::Cow::Borrowed(&self.products);
++        };
++        let mut ids = Vec::with_capacity(self.product_count());
++        for (i, &byte) in program.flags.iter().enumerate() {
++            let mut active = byte;
++            while active != 0 {
++                ids.push((i as u32) * 8 + active.trailing_zeros());
++                active &= active - 1;
+             }
+         }
+-        if ids.len()!=products || ids.last().is_some_and(|&i|i as usize>=gates) || stream.is_empty(){return Err("product gates")}
+-        self.products=ids;
+-        self.forward=Some(Program{stream:std::sync::Arc::new(stream.to_vec()),derived});
+-        Ok(())
++        std::borrow::Cow::Owned(ids)
+     }
+     pub(super) fn evaluate_forward(&self,values:&[bool],mut record:impl FnMut([bool;2]))->Res<Vec<bool>> {
+         let program=self.forward.as_ref().ok_or("no program")?;
+@@ -106,7 +118,6 @@
+         bits.resize(self.bits,false);
+         for (&slot,&v) in self.inputs.iter().zip(values){bits[slot as usize]=v;}
+         let mut adds=self.additions.iter().peekable();
+-        let mut products=self.products.iter().copied().peekable();
+         for i in 0..self.gate_count(){
+             while let Some(a)=adds.next_if(|a|a.before_gate==i){a.evaluate(&mut bits[..self.bits]);}
+             let out=word(&mut reader)?.wrapping_add(i as u32);
+@@ -114,14 +125,14 @@
+             let count=word(&mut reader)? as usize;
+             if bits.len()+count>self.bits+program.derived{return Err("derived slots")}
+             for _ in 0..count { bits.push(eval(&mut reader,&bits,out)?); }
+-            let product=if products.next_if(|&p|p as usize==i).is_some(){
++            let product=if program.flags[i/8] & (1 << (i%8)) != 0{
+                 let a=eval(&mut reader,&bits,out)?;
+                 let b=eval(&mut reader,&bits,out)?;
+                 record([a,b]);a&b
+             }else{false};
+             bits[out as usize]=eval(&mut reader,&bits,out)?^product;
+         }
+-        if reader.read(&mut [0u8]).map_err(|_|"program read")?!=0 || products.next().is_some(){return Err("program trailing data")}
++        if reader.read(&mut [0u8]).map_err(|_|"program read")?!=0{return Err("program trailing data")}
+         for a in adds{a.evaluate(&mut bits[..self.bits]);}
+         bits.truncate(self.bits);
+         Ok(bits)
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs
+@@ -713,7 +713,7 @@
+             return Err("wrong instance columns");
+         }
+         let mut packed = Packed::new(self.bits);
+-        let mut binary_operands = Vec::with_capacity(self.binary.products.len());
++        let mut binary_operands = Vec::with_capacity(self.binary.product_count());
+         let binary_bits = self
+             .binary
+             .evaluate_recording_products(inputs, |pair| binary_operands.push(pair))?;
+--- a/halo2/halo2_proofs/src/plonk/hinoki/proof/reductions/binary_sumcheck.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/proof/reductions/binary_sumcheck.rs
+@@ -44,12 +44,13 @@
+     };
+     let weights = GateWeights::factored(&point);
+     let mut masks = MaskState::new(layout, prover.map(|(_, masks)| masks));
+-    if prover.is_some_and(|(operands, _)| operands.len() != relation.products.len()) {
++    if prover.is_some_and(|(operands, _)| operands.len() != relation.product_count()) {
+         return None;
+     }
++    let product_ids = relation.product_indices();
+     let source = prover.map(|(operands, _)| ProductSource {
+         operands,
+-        gates: &relation.products,
++        gates: &product_ids,
+         weights: &weights,
+     });
+     let initial = source.as_ref().map(ProductSource::first_round);
+@@ -84,6 +85,7 @@
+         )
+     });
+     drop(tables);
++    drop(product_ids);
+     let [left, right] = masks.children(exchange, 0, clear)?;
+     masks.product(exchange, 0, &left, &right, &claim)?;
+     let eta = exchange.scalar()?;
+@@ -772,6 +774,37 @@
+             },
+             target,
+         ));
++    }
++
++    if !verifier && workers == 1 && !audit {
++        let plan = relation.plan.get_or_init(|| std::sync::Arc::new(Plan::compile(relation)));
++        let mut coefficients = Projection {
++            rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
++            row_log: shape.log_rows(),
++            first_bit: columns.start * rows,
++        };
++        let address = |slot| placement.map_or_else(|| start + slot, |p| p.address(slot));
++        let constant = plan.project_into(
++            |i| weights.at(i),
++            |i| product_weights.at(i),
++            eta,
++            |slot, weight| coefficients.add_bit(address(slot), weight),
++        );
++        #[cfg(not(target_os = "ios"))]
++        if std::env::var_os("CHECK_COEFFICIENTS").is_some() {
++            let (prior, old_constant) = plan.run(relation,1,|i| weights.at(i),|i| product_weights.at(i),eta);
++            assert!(old_constant==constant);
++            for (slot, &weight) in prior.iter().enumerate() {
++                let location = address(slot) - coefficients.first_bit;
++                assert!(weight == coefficients.rows[location / rows][location % rows]);
++            }
++            eprintln!("Matched all {} coefficients and constant",prior.len());
++        }
++        target += constant;
++        if let Some(bindings) = bindings {
++            target += bindings.apply(|bit, weight| coefficients.add_bit(bit, weight));
++        }
++        return finish_projection(shape, columns, coefficients, target);
+     }
+ 
+     // Collect the slot coefficients once. Preserve upstream's delayed row and
+@@ -890,6 +923,15 @@
+         target += bindings.apply(|bit, weight| coefficients.add_bit(bit, weight));
+     }
+ 
++    finish_projection(shape, columns, coefficients, target)
++}
++
++fn finish_projection<'a>(
++    shape: &Shape,
++    columns: std::ops::Range<usize>,
++    coefficients: Projection,
++    target: Gf,
++) -> Option<SumClaimGf<'a>> {
+     // Move the row buffers into the factored opening without copying them.
+     let mut terms = Vec::with_capacity(coefficients.rows.len());
+     for (column, row_weights) in columns.zip(coefficients.rows) {
+--- a/meter/Cargo.toml
++++ b/meter/Cargo.toml
+@@ -2,3 +2,6 @@
+ name = "meter"
+ version = "0.1.0"
+ edition = "2021"
++
++[dependencies]
++libc = "0.2"
+--- a/meter/src/lib.rs
++++ b/meter/src/lib.rs
+@@ -11,11 +11,48 @@
+ #[global_allocator]
+ static ALLOC: Meter = Meter;
+ 
+-// Forward every allocation unchanged to System. Count requested payload
+-// bytes only. The benchmark reads the counter around each synchronous drop.
++// Only page-aligned, anonymous regions owned by this library use the VM path.
++// Apple platforms have page sizes of at least 4096 bytes. Larger alignment
++// requests stay with System. Use the same layout decision on every free.
++fn mapped(layout: Layout) -> bool {
++    cfg!(target_vendor = "apple") && layout.size() >= 256 * 1024 && layout.align() <= 4096
++}
++
++unsafe fn reserve(layout: Layout, zero: bool) -> *mut u8 {
++    if !mapped(layout) {
++        return if zero {
++            System.alloc_zeroed(layout)
++        } else {
++            System.alloc(layout)
++        };
++    }
++    // Anonymous pages start zero-filled. No file or persistent storage is used.
++    let ptr = libc::mmap(
++        std::ptr::null_mut(),
++        layout.size(),
++        libc::PROT_READ | libc::PROT_WRITE,
++        libc::MAP_PRIVATE | libc::MAP_ANON,
++        -1,
++        0,
++    );
++    if ptr == libc::MAP_FAILED {
++        std::ptr::null_mut()
++    } else {
++        ptr.cast()
++    }
++}
++
++unsafe fn release(ptr: *mut u8, layout: Layout) {
++    if mapped(layout) {
++        // The pointer and length are those of the original, unshared mapping.
++        libc::munmap(ptr.cast(), layout.size());
++    } else {
++        System.dealloc(ptr, layout);
++    }
++}
+ unsafe impl GlobalAlloc for Meter {
+     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+-        let p = System.alloc(layout);
++        let p = reserve(layout, false);
+         if !p.is_null() {
+             increase(layout.size());
+         }
+@@ -23,7 +60,7 @@
+     }
+ 
+     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+-        let p = System.alloc_zeroed(layout);
++        let p = reserve(layout, true);
+         if !p.is_null() {
+             increase(layout.size());
+         }
+@@ -31,11 +68,24 @@
+     }
+ 
+     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+-        System.dealloc(p, layout);
++        release(p, layout);
+         LIVE.fetch_sub(layout.size(), Relaxed);
+     }
+ 
+     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
++        let Ok(next) = Layout::from_size_align(size, layout.align()) else {
++            return std::ptr::null_mut();
++        };
++        if mapped(layout) || mapped(next) {
++            // Keep the original allocation valid if the replacement fails.
++            // Count both buffers while they coexist during the copy.
++            let q = self.alloc(next);
++            if !q.is_null() {
++                std::ptr::copy_nonoverlapping(p, q, size.min(layout.size()));
++                self.dealloc(p, layout);
++            }
++            return q;
++        }
+         let q = System.realloc(p, layout, size);
+         if !q.is_null() {
+             if size >= layout.size() {
+@@ -66,11 +116,34 @@
+     MAX_LIVE.swap(0, Relaxed) - before
+ }
+ 
+-static STAGE: AtomicUsize=AtomicUsize::new(0);
+-pub fn mark(label:&str) {
+-    static START:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
+-    let t=START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+-    let now=live();
+-    let peak=STAGE.swap(now,Relaxed);
+-    eprintln!("stage,{label},{t:.4},{:.2},{:.2}",now as f64/1048576.,peak as f64/1048576.);
++static STAGE: AtomicUsize = AtomicUsize::new(0);
++pub fn mark(label: &str) {
++    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
++    let t = START
++        .get_or_init(std::time::Instant::now)
++        .elapsed()
++        .as_secs_f64();
++    let now = live();
++    let peak = STAGE.swap(now, Relaxed);
++    eprintln!(
++        "stage,{label},{t:.4},{:.2},{:.2}",
++        now as f64 / 1048576.,
++        peak as f64 / 1048576.
++    );
+ }
++
++#[cfg(test)]
++mod tests {
++    #[test]
++    fn preserves_data_across_large_and_small_allocations() {
++        let mut bytes = vec![0x5au8; 1024];
++        bytes.resize(300_001, 0x88);
++        bytes.resize(600_005, 0xff);
++        assert!(bytes[1024..300_001].iter().all(|&x| x == 0x88));
++        assert!(bytes[300_001..].iter().all(|&x| x == 0xff));
++        bytes.truncate(1024);
++        bytes.shrink_to_fit();
++        assert_eq!(bytes, vec![0x5a; 1024]);
++        assert!(vec![0u64; 65536].into_iter().all(|n| n == 0));
++    }
++}
+--- a/orchard/src/circuit.rs
++++ b/orchard/src/circuit.rs
+@@ -1417,7 +1417,7 @@
+ #[cfg(feature = "recovery-circuit")]
+ mod recovery;
+ #[cfg(feature="recovery-circuit")]
+-pub use recovery::{verify_397,release_397};
++pub use recovery::prove_397;
+ 
+ /// A checked fixture for benchmarking the experimental Ironwood recovery prover.
+ #[cfg(feature = "recovery-circuit")]
+--- a/orchard/src/circuit/recovery.rs
++++ b/orchard/src/circuit/recovery.rs
+@@ -138,7 +138,7 @@
+ mod payment;
+ mod prf_expand;
+ mod proof;
+-pub use proof::{verify_397,release_397};
++pub use proof::prove_397;
+ mod testing;
+ mod tree;
+ 
+--- a/orchard/src/circuit/recovery/proof.rs
++++ b/orchard/src/circuit/recovery/proof.rs
+@@ -223,7 +223,7 @@
+ }
+ 
+ mod joined;
+-pub use joined::{verify_397,release_397};
++pub use joined::prove_397;
+ 
+ fn instance_columns() -> Vec<Vec<InstanceValue>> {
+     let mut columns = vec![Vec::new(); INSTANCE_COLUMNS];
+--- a/orchard/src/circuit/recovery/proof/cache402.rs
++++ b/orchard/src/circuit/recovery/proof/cache402.rs
+@@ -25,11 +25,8 @@
+     }
+     (out.len()==expected && lo.len()==0 && hi.len()==0).then_some(out)
+ }
+-use std::{path::Path,io::{Read,Write},sync::Mutex};
++use std::{path::Path,io::{Read,Write}};
+ use alloc::vec::Vec;
+-static ACTIVE: Mutex<Option<RecoveryKey>>=Mutex::new(None);
+-/// Release the sole in-memory verifier after the last request completes.
+-pub fn release_397(){if let Ok(mut guard)=ACTIVE.lock(){guard.take();}}
+ fn read_pinned(path:&Path,len:usize,digest:[u8;32])->Option<Vec<u8>> {
+     let f=std::fs::File::open(path).ok()?;
+     if f.metadata().ok()?.len()!=len as u64{return None}
+--- a/orchard/src/circuit/recovery/proof/joined.rs
++++ b/orchard/src/circuit/recovery/proof/joined.rs
+@@ -514,11 +514,6 @@
+     Ok(RecoveryKey { key, recipe })
+ }
+ 
+-fn verify(k: &RecoveryKey, ins: &[Vec<Fp>], proof: &[u8]) -> bool {
+-    k.decode_proof(ins, proof)
+-        .is_some_and(|p| k.verify_instances(ins, &p))
+-}
+-
+ fn public(base: &IronwoodJoinSplit<true>, pk: &[u8]) -> Vec<Fp> {
+     let pre = preimages::capture(base).unwrap();
+     let tag = blake2b_simd::Params::new()
+@@ -554,30 +549,95 @@
+     k.key.prove_circuit_with_binary(j, &cols, &w)
+ }
+ include!("cache402.rs");
+-#[cfg(not(target_os="ios"))]
+-/// Export W375 verifier and prover data for the test transaction.
+-pub fn verify_397(_data:&[u8],src:&Path,_path:&Path,_mode:i32)->Result<[f64;32],i32>{
++fn load_408(src:&Path,path:&Path,p:&Path,mode:i32,out:&mut [f64;32],expected:[u8;32])->Result<RecoveryKey,i32>{
++    #[cfg(target_os="ios")]
++    let pin=*include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../Keys/prover",env!("NOTE_COUNT"),".pin"));
++    #[cfg(not(target_os="ios"))]
++    let pin=std::fs::read(p.with_extension("pin")).map_err(|_|56)?.try_into().map_err(|_|57)?;
++    let n=std::fs::metadata(p).map_err(|_|58)?.len();
++    if n>96*1024*1024{return Err(59)}
++    let mut k=load_cached(src,path,mode,out)?;
++    let data=read_pinned(p,n as usize,pin).ok_or(60)?;
++    let mut bytes=data.strip_prefix(b"LAB408PK").and_then(|d|d.strip_prefix(&expected)).ok_or(61)?;
++    let mut next=||->Result<usize,i32>{
++        let (w,tail)=bytes.split_at_checked(4).ok_or(62)?;
++        bytes=tail;
++        Ok(u32::from_le_bytes(w.try_into().unwrap()) as usize)
++    };
++    let input_count=next()?;
++    let count=next()?;
++    if input_count>32_000_000 || count>100_000{return Err(63)}
++    let hash_bytes=(0..count).map(|_|next()).collect::<Result<Vec<_>,_>>()?;
++    let (graph_pin,graph)=bytes.split_at_checked(32).ok_or(64)?;
++    k.key.attach_forward_package(graph,graph_pin.try_into().unwrap(),expected).map_err(|_|65)?;
++    k.recipe=binary::Recipe{input_count,hash_bytes};
++    out[29]=n as f64;
++    Ok(k)
++}
++
++/// Construct the public inputs and proofs on the device. The Mac checks the output.
++pub fn prove_397(src:&Path,path:&Path,mode:i32)->Result<[f64;32],i32>{
+     use halo2_proofs::plonk::hinoki::{derived_mode,policy,projection_benchmark};
+-    policy(0); derived_mode(false,false); projection_benchmark(0,false);
+-    let j=Joined{base:join_split_fixture().0.with_blake2b::<true>()};
+-    let p=&src.with_file_name("prover2.bin");
+-    let mut k=compile_variant(&j,false).map_err(|_|50)?;
+-    let expected=k.key_digest();
+-    std::fs::write("Keys/digest.bin",expected).unwrap();
+-    let mut buf=b"LAB408PK".to_vec();
+-    buf.extend_from_slice(&expected);
+-    for n in [k.recipe.input_count,k.recipe.hash_bytes.len()].iter().chain(k.recipe.hash_bytes.iter()){
+-        buf.extend_from_slice(&u32::try_from(*n).map_err(|_|52)?.to_le_bytes());
++    policy(0);
++    derived_mode(false,false);
++    let mut out=[0.;32];
++    let expected=reference(NOTES,mode).ok_or(21)?.4;
++    let trace=path.with_file_name(alloc::format!("phone416-{NOTES}.csv"));
++    let mut log=std::fs::File::create(trace).map_err(|_|40)?;
++    macro_rules! record {
++        ($($arg:tt)*)=>{writeln!(log,$($arg)*).map_err(|_|41)?};
+     }
+-    let graph=k.key.forward_package().map_err(|_|53)?;
+-    let graph_pin=*blake2s_simd::blake2s(&graph).as_array();
+-    buf.extend_from_slice(&graph_pin);
+-    buf.extend_from_slice(&graph);
+-    persist(p,&buf).map_err(|_|54)?;
+-    persist(&p.with_extension("pin"),blake2s_simd::blake2s(&buf).as_bytes()).map_err(|_|55)?;
+-    println!("export,{NOTES},{}",buf.len());
+-
+-    k.key.clear_derived();k.key.clear_fine();k.key.bench_plan_only();
+-    k.key.save_prepared(std::path::Path::new("key2-12.bin"),12).unwrap();
+-    Ok([0.;32])
++    record!("start,{NOTES},416");
++    let (raw,mut instance)=join_split_fixture();
++    let j=Joined{base:raw.with_blake2b::<true>()};
++    let pkg=src.with_file_name(alloc::format!("prover{NOTES}.bin"));
++    let mut slot=None;
++    let start=Instant::now();
++    let initial=meter::live();
++    let setup=meter::transient_bytes(||slot=Some(load_408(src,path,&pkg,mode,&mut out,expected)));
++    out[0]=start.elapsed().as_secs_f64()*1000.;
++    out[1]=(setup+initial) as f64/1048576.;
++    let k=slot.ok_or(29)??;
++    projection_benchmark(1, false);
++    if k.key_digest()!=expected{return Err(3)}
++    record!("setup,{:.6},{:.4},{:02x?}",out[0],out[1],expected);
++    record!("cache,{},{},{:.4},{:.4}",out[20],out[29],out[26],out[22]);
++    let input = path.with_file_name("ledger416.bin");
++    let record_bytes = std::fs::read(&input).map_err(|_|48)?;
++    std::fs::remove_file(&input).map_err(|_|49)?;
++    if NOTES != 2 || record_bytes.len() != 68 + Candidate::W375.signature_size() { return Err(42) }
++    let (pk, rest) = record_bytes.split_at(36);
++    let (tx,sig) = rest.split_at(32);
++    if tx != [0x5a; 32] {return Err(50)}
++    let tag = public(&j.base,pk);
++    instance.sighash=tx.try_into().unwrap();
++    let mut ins=instance.to_halo2_instance();
++    let before=meter::live();
++    let mut proof=None;
++    let tick=Instant::now();
++    let extra=meter::transient_bytes(||{
++        ins[SIGHASH_COLUMN].extend_from_slice(&tag);
++        proof=Some(prove(&k,&j,&ins,tx,pk,sig).map(|p|p.to_bytes()));
++    });
++    let ms=tick.elapsed().as_secs_f64()*1000.;
++    let p=proof.ok_or(43)?.map_err(|_|44)?;
++    out[24]=start.elapsed().as_secs_f64()*1000.;
++    record!("prove,2048,0,{ms:.6},{},{:.4}",p.len(),(before+extra) as f64/1048576.);
++    out[10]=NOTES as f64;
++    out[12]=1.;
++    out[25]=meter::live() as f64/1048576.;
++    out[27]=ms;
++    drop(k);
++    let mut file=expected.to_vec();
++    file.extend_from_slice(&(ins.len() as u32).to_le_bytes());
++    for col in ins {
++        file.extend_from_slice(&(col.len() as u32).to_le_bytes());
++        for x in col {file.extend_from_slice(&x.to_repr());}
++    }
++    file.extend_from_slice(&(p.len() as u32).to_le_bytes());
++    file.extend_from_slice(&p);
++    persist(&path.with_file_name("proof416.bin"),&file).map_err(|_|47)?;
++    out[30]=file.len() as f64;
++    record!("complete,{NOTES},1,0");
++    Ok(out)
+ }
+--- a/orchard/src/circuit/recovery/proof/pins406_2.rs
++++ b/orchard/src/circuit/recovery/proof/pins406_2.rs
+@@ -1,4 +1,4 @@
+ fn reference(n:usize, mode:i32)->Option<(usize,[u8;32],usize,[u8;32],[u8;32])> {
+     if (n,mode)!=(2,20){return None}
+-    Some((6363414,[227, 102, 43, 27, 248, 63, 4, 137, 144, 186, 31, 110, 230, 64, 241, 195, 59, 106, 57, 175, 6, 161, 60, 37, 168, 202, 119, 17, 210, 221, 151, 157],112443082,[117, 246, 251, 140, 51, 140, 63, 111, 133, 148, 204, 212, 183, 1, 108, 66, 218, 194, 199, 168, 247, 204, 45, 216, 108, 110, 8, 19, 10, 98, 116, 4],[113, 198, 40, 174, 45, 1, 33, 143, 59, 57, 221, 57, 82, 68, 235, 40, 106, 92, 216, 52, 246, 125, 189, 182, 141, 246, 151, 68, 151, 136, 66, 156]))
++    Some((6068798,[183, 126, 27, 73, 3, 186, 57, 85, 227, 209, 54, 37, 15, 87, 25, 77, 68, 166, 126, 83, 248, 182, 123, 76, 181, 132, 137, 202, 2, 126, 169, 234],110635105,[207, 24, 151, 18, 96, 211, 91, 160, 247, 249, 190, 28, 159, 214, 251, 6, 243, 39, 223, 135, 81, 3, 248, 118, 119, 49, 157, 171, 150, 10, 31, 176],[169, 50, 14, 40, 169, 234, 216, 195, 105, 139, 207, 244, 61, 99, 97, 241, 136, 56, 145, 55, 82, 176, 188, 26, 35, 96, 90, 216, 186, 124, 105, 185]))
+ }
+--- /dev/null
++++ b/src/lib.rs
+@@ -0,0 +1,16 @@
++use std::ffi::{CStr,c_char};
++/// # Safety
++/// Both input paths must be NUL terminated UTF-8. Output has space for 32 doubles.
++#[no_mangle]
++pub unsafe extern "C" fn vizor416_prove(src:*const c_char,cache:*const c_char,mode:i32,out:*mut f64)->i32{
++    if src.is_null()||cache.is_null()||out.is_null(){return -1;}
++    let (Ok(s),Ok(c))=(CStr::from_ptr(src).to_str(),CStr::from_ptr(cache).to_str()) else {return -1;};
++    let (s,c)=(std::path::PathBuf::from(s),std::path::PathBuf::from(c));
++    let child=std::thread::Builder::new().stack_size(16*1024*1024)
++        .spawn(move||orchard::circuit::prove_397(&s,&c,mode));
++    match child.ok().and_then(|c|c.join().ok()){
++        Some(Ok(v))=>{std::ptr::copy_nonoverlapping(v.as_ptr(),out,32);0}
++        Some(Err(e))=>e,
++        None=>-2,
++    }
++}
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,4 +1,11 @@
+ use std::path::Path;
+ fn main(){
+-    std::thread::Builder::new().stack_size(32<<20).spawn(||orchard::circuit::verify_397(&[],Path::new("Keys/key2-20.bin"),Path::new("host-cache/key2.bin"),20).unwrap()).unwrap().join().unwrap();
++    std::thread::Builder::new().stack_size(16<<20).spawn(run).unwrap().join().unwrap();
+ }
++fn run(){
++    let n=env!("NOTE_COUNT");
++    let src=format!("Keys/key{n}-20.bin");
++    let path=format!("host-cache/key{n}.bin");
++    let v=orchard::circuit::prove_397(Path::new(&src),Path::new(&path),20).expect("local test proof");
++    println!("setup_ms {:.3}, first_ms {:.3}, warm_ms {:.3}",v[0],v[24],v[27]);
++}

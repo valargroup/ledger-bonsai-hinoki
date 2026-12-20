@@ -1,0 +1,3 @@
+host/*.patch whitespace=-blank-at-eol
+device/*.patch whitespace=-blank-at-eol
+fixtures/*.bin binary

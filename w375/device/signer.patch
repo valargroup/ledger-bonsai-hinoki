@@ -1,0 +1,398 @@
+--- a/blake2.rs
++++ b/blake2.rs
+@@ -1,6 +1,6 @@
+ //! BLAKE2s-256 and BLAKE2b-512 (RFC 7693) for Bonsai's hashes. The OS's BLAKE2b cannot take a key,
+ //! and the tree hashes resume BLAKE2s from the state after the public seed's block, so both are
+-//! here. Only full digests are computed: a hash truncated to a node keeps its first 20 bytes.
++//! here. Only full digests are computed: a hash truncated to a node keeps its first 18 bytes.
+ use zeroize::Zeroize;
+ 
+ const SIGMA: [[u8; 16]; 10] = [
+@@ -85,18 +85,19 @@
+     h
+ }
+ 
+-/// The first 20 bytes of BLAKE2s-256 over a 64-byte block that left `midstate`, then the first
++/// The first 18 bytes of BLAKE2s-256 over a 64-byte block that left `midstate`, then the first
+ /// `len` bytes of `scratch.block`, which are the last block: 1 to 64 bytes.
+ #[optimize(speed)]
+-pub(super) fn blake2s_node(midstate: &[u32; 8], scratch: &mut Scratch, len: usize) -> [u8; 20] {
++pub(super) fn blake2s_node(midstate: &[u32; 8], scratch: &mut Scratch, len: usize) -> [u8; 18] {
+     scratch.block[len..].fill(0);
+     let mut h = *midstate;
+     // The input is at most two blocks long.
+     compress_s(&mut h, scratch, 64 + len as u32, true);
+-    let mut node = [0; 20];
++    let mut node = [0; 18];
+     for (out, word) in node.as_chunks_mut::<4>().0.iter_mut().zip(h) {
+         *out = word.to_le_bytes();
+     }
++    node[16..].copy_from_slice(&h[4].to_le_bytes()[..2]);
+     node
+ }
+ 
+@@ -252,10 +253,10 @@
+         digest
+     }
+ 
+-    /// The first 20 bytes of the digest.
+-    pub(super) fn node(self) -> [u8; 20] {
++    /// The first 18 bytes of the digest.
++    pub(super) fn node(self) -> [u8; 18] {
+         let mut digest = self.finalize();
+-        let node = digest[..20].try_into().unwrap();
++        let node = digest[..18].try_into().unwrap();
+         digest.zeroize();
+         node
+     }
+@@ -310,4 +311,21 @@
+         h[i] ^= v[i] ^ v[i + 8];
+     }
+     v.zeroize();
++}
++
++/// One final BLAKE2s block for the compact WOTS digit input.
++#[optimize(speed)]
++pub(super) fn short_personal(scratch: &mut Scratch, personal: &[u8; 8]) -> [u8; 18] {
++    let mut h = IV_S;
++    h[0] ^= 0x0101_0020;
++    h[6] ^= u32::from_le_bytes(personal[..4].try_into().unwrap());
++    h[7] ^= u32::from_le_bytes(personal[4..].try_into().unwrap());
++    scratch.block[62..].fill(0);
++    compress_s(&mut h, scratch, 62, true);
++    let mut node = [0u8; 18];
++    for (dst, x) in node.as_chunks_mut::<4>().0.iter_mut().zip(h) {
++        *dst = x.to_le_bytes();
++    }
++    node[16..].copy_from_slice(&h[4].to_le_bytes()[..2]);
++    node
+ }
+--- a/scheme.rs
++++ b/scheme.rs
+@@ -1,24 +1,18 @@
+-//! Bonsai (ZPQ-B2SB-160, regular mode) key setup and signing, ported from the valargroup/bonsai
+-//! Ledger signer as of zpq-blake2-160 0.4.0-rc.2. The device cannot hold a key's top tree, so
+-//! setup sends its public leaves out as they are made and keeps only the nodes needed to reach the
+-//! root, and a signature takes the top tree's path from the host. A signature leaves the device in
+-//! pieces as they are made.
+-use super::blake2::{Blake2b, Scratch, blake2b_midstate, blake2s_midstate, blake2s_node};
++//! Synthetic two-layer Bonsai 375 signing for the Hinoki benchmark.
++use super::blake2::{blake2b_midstate, blake2s_midstate, blake2s_node, Blake2b, Scratch};
+ use core::ops::Range;
+ use zeroize::Zeroize;
+ 
+-pub const N: usize = 20;
++pub const N: usize = 18;
+ pub type Node = [u8; N];
+-const HEIGHTS: [u8; 3] = [8, 8, 16];
++const HEIGHTS: [u8; 2] = [9, 11];
+ /// Height of each layer's live subtree, bottom layer first.
+-const LIVE_HEIGHTS: [u8; 3] = [7, 7, 9];
++const LIVE_HEIGHTS: [u8; 2] = [7, 10];
+ const LIVE_HEIGHT: usize = LIVE_HEIGHTS[HEIGHTS.len() - 1] as usize;
+-const TOTAL_HEIGHT: u32 = 32;
+-/// Live height of both lower trees. Each has one derived right sibling, at this height.
+-const LOWER_LIVE_HEIGHT: u32 = LIVE_HEIGHTS[0] as u32;
++const TOTAL_HEIGHT: u32 = 20;
+ const FORS_TREES: usize = 18;
+ const FORS_HEIGHT: u32 = 10;
+-const GRIND_BITS: u32 = 0;
++const GRIND_BITS: u32 = 6;
+ const TOP_HEIGHT: usize = HEIGHTS[HEIGHTS.len() - 1] as usize;
+ const TOP_LAYER: u32 = (HEIGHTS.len() - 1) as u32;
+ pub const TOP_LEAVES: u32 = 1 << LIVE_HEIGHT;
+@@ -26,11 +20,11 @@
+ pub const UPPER_SIBLINGS: usize = TOP_HEIGHT - LIVE_HEIGHT;
+ /// The top tree's authentication path of the leaf a signature uses, which the host supplies.
+ pub const TOP_PATH_BYTES: usize = TOP_HEIGHT * N;
+-const WOTS_CHAINS: usize = 53;
+-const WOTS_DIGIT_BITS: u32 = 3;
+-const WOTS_LEADING_ZERO_BITS: u32 = 1;
+-const WOTS_STEPS: u32 = 7;
+-const WOTS_DIGIT_SUM: u32 = 232;
++const WOTS_CHAINS: usize = 144;
++const WOTS_DIGIT_BITS: u32 = 1;
++const WOTS_LEADING_ZERO_BITS: u32 = 0;
++const WOTS_STEPS: u32 = 1;
++const WOTS_DIGIT_SUM: u32 = 91;
+ const WOTS_COUNTER_BYTES: usize = 4;
+ const WOTS_BYTES: usize = WOTS_COUNTER_BYTES + WOTS_CHAINS * N;
+ /// The largest piece of a signature: a one-time signature.
+@@ -62,14 +56,12 @@
+ };
+ 
+ const _: () = {
+-    // The digit reader, the randomizer search and the lower-tree code are written for these.
+-    assert!(GRIND_BITS == 0);
+-    assert!(WOTS_LEADING_ZERO_BITS == 1 && WOTS_DIGIT_BITS == 3);
+-    assert!(WOTS_STEPS == (1 << WOTS_DIGIT_BITS) - 1);
+-    assert!(WOTS_CHAINS as u32 == (8 * N as u32 - WOTS_LEADING_ZERO_BITS) / WOTS_DIGIT_BITS);
+-    assert!(HEIGHTS[0] == HEIGHTS[1] && LIVE_HEIGHTS[0] == LIVE_HEIGHTS[1]);
+-    assert!(LIVE_HEIGHTS[0] + 1 == HEIGHTS[0]);
+-    assert!(PRUNED_POSITION_BITS == 0xFE00_8080);
++    assert!(LIVE_HEIGHTS[0] <= HEIGHTS[0] && LIVE_HEIGHTS[1] <= HEIGHTS[1]);
++    assert!(PRUNED_POSITION_BITS == 0x80180);
++    assert!(WOTS_CHAINS == N * 8);
++    assert!(
++        TOTAL_HEIGHT as usize + FORS_TREES * FORS_HEIGHT as usize + GRIND_BITS as usize <= 31 * 8
++    );
+ };
+ 
+ /// The hash personalizations and the parent hash's name in [`PARAMETER_BLOCK`], in order.
+@@ -92,7 +84,7 @@
+ };
+ 
+ /// Every parameter and label that decides what a one-time key signs, encoded as in the
+-/// specification. Seed derivation hashes it, and it must equal [`PUBLISHED_PARAMETER_BLOCK`].
++/// specification. Also bind the test-only compact encoding when deriving seeds.
+ const PARAMETER_BLOCK: [u8; PARAMETER_BLOCK_BYTES] = {
+     let mut block = BlockWriter {
+         bytes: [0; PARAMETER_BLOCK_BYTES],
+@@ -120,40 +112,9 @@
+         label += 1;
+     }
+     assert!(block.len == PARAMETER_BLOCK_BYTES);
+-    let mut at = 0;
+-    while at < PARAMETER_BLOCK_BYTES {
+-        assert!(block.bytes[at] == PUBLISHED_PARAMETER_BLOCK[at]);
+-        at += 1;
+-    }
+     block.bytes
+ };
+ 
+-/// The same bytes as `PUBLISHED_PARAMETER_BLOCK` in the reference signer (zpq-blake2-160 0.4.0-rc.2).
+-/// If this fails to compile, the device would derive different keys from the software wallet.
+-const PUBLISHED_PARAMETER_BLOCK: &[u8; PARAMETER_BLOCK_BYTES] = b"\
+-    \x00\x00\x00\x14\
+-    \x00\x00\x00\x12\
+-    \x00\x00\x00\x0a\
+-    \x00\x00\x00\x00\
+-    \x00\x00\x00\x03\
+-    \x00\x00\x00\x08\
+-    \x00\x00\x00\x07\
+-    \x00\x00\x00\x08\
+-    \x00\x00\x00\x07\
+-    \x00\x00\x00\x10\
+-    \x00\x00\x00\x09\
+-    \x00\x00\x00\x03\
+-    \x00\x00\x00\x35\
+-    \x00\x00\x00\xe8\
+-    \x00\x00\x00\x01\
+-    \x00\x00\x00\x04\
+-    \x00\x00\x00\x10ZPQMSGv1\0\0\0\0\0\0\0\0\
+-    \x00\x00\x00\x10ZPQDGSv1\0\0\0\0\0\0\0\0\
+-    \x00\x00\x00\x10ZPQRNDv1\0\0\0\0\0\0\0\0\
+-    \x00\x00\x00\x08ZPQWOTv1\
+-    \x00\x00\x00\x10ZPQPRNv1\0\0\0\0\0\0\0\0\
+-    \x00\x00\x00\x0bBLAKE2s-256";
+-
+ struct BlockWriter {
+     bytes: [u8; PARAMETER_BLOCK_BYTES],
+     len: usize,
+@@ -335,11 +296,12 @@
+     }
+ }
+ 
+-/// SK.seed and SK.prf of a regular key: BLAKE2b-512 keyed by the 40-byte secret over regular mode
++/// SK.seed and SK.prf of a regular key: BLAKE2b-512 keyed by the 36-byte secret over regular mode
+ /// (0), the secret's role (0 for tree secrets, 1 for randomizers) and the BLAKE2b-512 hash of the
+ /// parameter block.
+ fn regular_seeds(secret: &[u8; 2 * N]) -> (Node, Node) {
+     let mut parameters = Blake2b::new();
++    parameters.update(b"Hinoki 2x2 Bonsai 375 test only, 22-byte digit address");
+     parameters.update(&PARAMETER_BLOCK);
+     let parameters = parameters.finalize();
+     let derive = |role: u8| {
+@@ -423,19 +385,22 @@
+         self.hash.f(scratch, address, &self.sk_seed)
+     }
+ 
+-    /// The public leaf of the one-time key at `address`: its 53 chain ends hashed together.
++    /// The public leaf of the one-time key at `address`: its 144 chain ends hashed together.
+     #[optimize(speed)]
+     fn wots_public_key(&self, scratch: &mut Scratch, address: &Address) -> Node {
+         let mut secrets = address.wots_prf().compressed();
+         let mut steps = address.compressed();
+-        let mut ends = [[0u8; N]; WOTS_CHAINS];
+-        for (chain, end) in (0..).zip(ends.iter_mut()) {
++        let mut ends = Blake2b::resume(&self.hash.long);
++        ends.update(&address.wots_pk().compressed());
++        for chain in 0..WOTS_CHAINS as u32 {
+             let secret = self.wots_secret(scratch, &mut secrets, chain);
+-            *end = self
+-                .hash
+-                .chain(scratch, &mut steps, chain, secret, 0..WOTS_STEPS);
++            ends.update(
++                &self
++                    .hash
++                    .chain(scratch, &mut steps, chain, secret, 0..WOTS_STEPS),
++            );
+         }
+-        self.hash.t(&address.wots_pk().compressed(), &ends)
++        ends.node()
+     }
+ 
+     #[optimize(speed)]
+@@ -537,21 +502,6 @@
+     }
+ }
+ 
+-/// The digit of every chain, read from the first 160 bits of a digit hash.
+-fn wots_digits(digest: &Node) -> [u32; WOTS_CHAINS] {
+-    let mut bytes = digest[1..].iter();
+-    let mut buffer = u32::from(digest[0] & 0x7f);
+-    let mut held = 7;
+-    core::array::from_fn(|_| {
+-        if held < 3 {
+-            buffer = (buffer << 8) | u32::from(*bytes.next().unwrap());
+-            held += 8;
+-        }
+-        held -= 3;
+-        (buffer >> held) & WOTS_STEPS
+-    })
+-}
+-
+ /// `count` bits of `bytes` from bit `start`, most significant first.
+ fn bits(bytes: &[u8], start: usize, count: usize) -> u32 {
+     (start..start + count).fold(0, |acc, i| {
+@@ -590,7 +540,13 @@
+             second.update(part);
+         }
+         let digest: [u8; 31] = second.finalize()[..31].try_into().unwrap();
+-        if bits(&digest, fors_bits, TOTAL_HEIGHT as usize) & PRUNED_POSITION_BITS == 0 {
++        if bits(&digest, fors_bits, TOTAL_HEIGHT as usize) & PRUNED_POSITION_BITS == 0
++            && bits(
++                &digest,
++                fors_bits + TOTAL_HEIGHT as usize,
++                GRIND_BITS as usize,
++            ) == 0
++        {
+             return Some((randomizer, digest));
+         }
+     }
+@@ -634,60 +590,51 @@
+         out[..WOTS_COUNTER_BYTES].copy_from_slice(&counter.to_be_bytes());
+         let mut secrets = address.wots_prf().compressed();
+         let mut steps = address.compressed();
+-        let mut ends = [[0u8; N]; WOTS_CHAINS];
++        let mut ends = Blake2b::resume(&self.hash.long);
++        ends.update(&address.wots_pk().compressed());
+         let values = out[WOTS_COUNTER_BYTES..].as_chunks_mut::<N>().0;
+-        for ((chain, end), slot) in (0..).zip(ends.iter_mut()).zip(values) {
++        for (chain, slot) in (0..).zip(values) {
+             let secret = self.wots_secret(scratch, &mut secrets, chain);
+-            let digit = digits[chain as usize];
++            let digit = bits(&digits, chain as usize, 1);
+             *slot = self
+                 .hash
+                 .chain(scratch, &mut steps, chain, secret, 0..digit);
+-            *end = self
+-                .hash
+-                .chain(scratch, &mut steps, chain, *slot, digit..WOTS_STEPS);
++            ends.update(
++                &self
++                    .hash
++                    .chain(scratch, &mut steps, chain, *slot, digit..WOTS_STEPS),
++            );
+         }
+-        Some(self.hash.t(&address.wots_pk().compressed(), &ends))
++        Some(ends.node())
+     }
+ 
+-    /// The smallest counter whose digit hash of `message` at `address` has a clear leading bit
+-    /// and digits that add up to the required sum, with those digits; about one in 4,140
+-    /// qualifies. The 66-byte input ends with the counter's two low bytes in its second block,
+-    /// so the first block is compressed once for each value of the two high bytes.
++    /// Use the full compressed address for W375.
+     #[optimize(speed)]
+     fn digit_search(
+         &self,
+         scratch: &mut Scratch,
+         address: &Address,
+         message: &Node,
+-    ) -> Option<(u32, [u32; WOTS_CHAINS])> {
+-        const { assert!(N + 22 + N + WOTS_COUNTER_BYTES == 66) };
+-        for high in 0..=u16::MAX {
+-            scratch.block[..20].copy_from_slice(&self.pk_seed);
+-            scratch.block[20..42].copy_from_slice(&address.compressed());
+-            scratch.block[42..62].copy_from_slice(message);
+-            scratch.block[62..].copy_from_slice(&high.to_be_bytes());
+-            let start = blake2s_midstate(scratch, WOTS_PERSONALIZATION);
+-            for low in 0..=u16::MAX {
+-                scratch.block[..2].copy_from_slice(&low.to_be_bytes());
+-                let hash = blake2s_node(&start, scratch, 2);
+-                if hash[0] & 0x80 != 0 {
+-                    continue;
+-                }
+-                let digits = wots_digits(&hash);
+-                if digits.iter().sum::<u32>() == WOTS_DIGIT_SUM {
+-                    return Some(((u32::from(high) << 16) | u32::from(low), digits));
+-                }
++    ) -> Option<(u32, Node)> {
++        let addr = address.compressed();
++        if addr[14..] != [0; 8] {
++            return None;
++        }
++        scratch.block[..18].copy_from_slice(&self.pk_seed);
++        scratch.block[18..40].copy_from_slice(&addr);
++        scratch.block[40..58].copy_from_slice(message);
++        for counter in 0..=u32::MAX {
++            scratch.block[58..62].copy_from_slice(&counter.to_be_bytes());
++            let hash = super::blake2::short_personal(scratch, WOTS_PERSONALIZATION);
++            if hash.iter().map(|v| v.count_ones()).sum::<u32>() == WOTS_DIGIT_SUM {
++                return Some((counter, hash));
+             }
+         }
+         None
+     }
+ 
+-    /// The node at `height` and `index` of a lower tree, whose right half above the live subtree
+-    /// is a derived sibling.
++    /// Compute a node inside the live portion of the lower tree.
+     fn xmss_node(&self, scratch: &mut Scratch, address: &Address, height: u32, index: u32) -> Node {
+-        if height == LOWER_LIVE_HEIGHT && index == 1 {
+-            return self.surrogate(address, LOWER_LIVE_HEIGHT as usize);
+-        }
+         if height == 0 {
+             let mut leaf = *address;
+             leaf.set_key_pair(index);
+@@ -735,7 +682,7 @@
+ impl Stream {
+     /// The top-tree leaf whose path the host must provide.
+     pub fn top_index(&self) -> u16 {
+-        // The top tree is 16 high, so the index fits.
++        // The top tree is 11 high, so the index fits.
+         (self.address >> (TOTAL_HEIGHT - TOP_HEIGHT as u32)) as u16
+     }
+ 
+@@ -795,7 +742,7 @@
+     }
+ 
+     /// Writes FORS tree `tree`'s secret for the signed leaf and that leaf's path. The tree's
+-    /// 1,024 leaves are hashed into a stack of subtree roots as they are made, keeping each path
++    /// 2,048 leaves are hashed into a stack of subtree roots as they are made, keeping each path
+     /// node as it appears. After the last tree, compresses the roots into the node the bottom
+     /// layer signs.
+     fn fors_piece(&mut self, scratch: &mut Scratch, key: &Key, tree: usize, out: &mut [u8]) {
+@@ -836,7 +783,7 @@
+                 depth -= 1;
+                 z += 1;
+                 index >>= 1;
+-                // `z` is at most the FORS height, 10.
++                // `z` is at most the FORS height, 11.
+                 set_words(&mut parents, z as u32, (first >> z) + index);
+                 node = hash.h(scratch, &parents, &stack[depth], &node);
+             }
+@@ -877,7 +824,11 @@
+         } else {
+             let mut node = self.message;
+             for level in 0..height {
+-                let sibling = key.xmss_node(scratch, &address, level, (leaf >> level) ^ 1);
++                let sibling = if level < u32::from(LIVE_HEIGHTS[layer]) {
++                    key.xmss_node(scratch, &address, level, (leaf >> level) ^ 1)
++                } else {
++                    key.surrogate(&address, level as usize)
++                };
+                 let offset = level as usize * N;
+                 out[offset..offset + N].copy_from_slice(&sibling);
+                 node = key.join(scratch, &address, level, leaf >> level, &node, &sibling);

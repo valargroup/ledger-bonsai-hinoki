@@ -1,0 +1,2141 @@
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -651,9 +651,6 @@
+ [[package]]
+ name = "meter"
+ version = "0.1.0"
+-dependencies = [
+- "libc",
+-]
+ 
+ [[package]]
+ name = "nonempty"
+--- a/halo2/halo2_proofs/src/plonk/hinoki/batch.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/batch.rs
+@@ -15,10 +15,69 @@
+ };
+ 
+ thread_local! {
++    static MEMORY: Cell<usize> = const { Cell::new(0) };
++    static XOR_MODE: Cell<usize> = const { Cell::new(0) };
++    pub(super) static WIDTH: Cell<usize> = const { Cell::new(1) };
++    pub(super) static RESCALE: Cell<bool> = const { Cell::new(false) };
+     pub(super) static OPTIONS: Cell<(usize,bool)> = const { Cell::new((0,false)) };
+     pub(super) static ELAPSED: Cell<u64> = const { Cell::new(0) };
+ }
+ 
++/// Use one worker with rescaled gate weights, two independent products,
++/// grouped XOR propagation and in-place output. Restore the caller's
++/// settings even if the verifier unwinds.
++pub fn with_in_place_verifier<T>(verify: impl FnOnce() -> T) -> T {
++    struct Saved((usize, bool), bool, usize, usize, usize);
++    impl Drop for Saved {
++        fn drop(&mut self) {
++            OPTIONS.set(self.0);
++            RESCALE.set(self.1);
++            WIDTH.set(self.2);
++            XOR_MODE.set(self.3);
++            MEMORY.set(self.4);
++        }
++    }
++    let _saved = Saved(
++        OPTIONS.replace((1, false)),
++        RESCALE.replace(true),
++        WIDTH.replace(2),
++        XOR_MODE.replace(2),
++        MEMORY.replace(1),
++    );
++    verify()
++}
++
++/// Select the existing plan or in-place output.
++pub fn memory_mode(mode: usize) {
++    assert!(mode <= 1);
++    MEMORY.set(mode);
++}
++
++pub(super) fn single_worker_mode(workers: usize) -> usize {
++    if workers == 1 && WIDTH.get() == 2 && XOR_MODE.get() == 2 {
++        MEMORY.get()
++    } else {
++        0
++    }
++}
++
++/// Select generic, fixed-arity, or four-at-a-time reverse XOR propagation.
++pub fn xor_mode(mode: usize) {
++    assert!(mode <= 2);
++    XOR_MODE.set(mode);
++}
++
++/// Select independent gates per inner loop on this verifier thread.
++pub fn simd_width(width: usize) {
++    assert!(matches!(width, 1 | 2 | 4));
++    WIDTH.set(width);
++}
++
++/// Select the verifier-only rescaled projection for this benchmark thread.
++pub fn rescale_projection(enabled: bool) {
++    RESCALE.set(enabled);
++}
++
+ /// Select the experimental projection for subsequent calls on this thread.
+ /// Zero selects the unmodified algorithm. Audit compares every coefficient.
+ pub fn projection_benchmark(workers: usize, audit: bool) {
+@@ -31,8 +90,7 @@
+     ELAPSED.get()
+ }
+ 
+-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+-#[derive(serde::Serialize, serde::Deserialize)]
++#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+ pub(super) struct Cursor {
+     bits: usize,
+     gates: usize,
+@@ -77,10 +135,9 @@
+     derived_pages: Vec<Arc<[u32]>>,
+ }
+ 
+-#[derive(Debug, Copy, Clone)]
+-#[derive(serde::Serialize, serde::Deserialize)]
++#[derive(Debug, Copy, Clone, serde::Serialize, serde::Deserialize)]
+ enum Import {
+-    Witness(u32),
++    Witness(u32, #[serde(skip)] u32),
+     Derived { block: u32, offset: u32 },
+ }
+ 
+@@ -132,7 +189,7 @@
+                         _ => *indices.entry(w).or_insert_with(|| {
+                             let n = base + derived.len() + imports.len();
+                             imports.push(match w {
+-                                Wire::Witness(i) => Import::Witness(i),
++                                Wire::Witness(i) => Import::Witness(i, 0),
+                                 Wire::Derived(i) => {
+                                     let j = i as usize;
+                                     let owner = blocks.partition_point(|b| b.derived.end <= j);
+@@ -241,47 +298,88 @@
+         let imports = blocks.iter().map(|b| b.imports.len()).sum::<usize>();
+         eprintln!("specialized,{fast_count}");
+         eprintln!("plan blocks={} unique_pages={} code_bytes={bytes} imports={imports} levels={} gates={} derived={} build_ms={:.2}",blocks.len(),templates.len(),levels.len(),c.gates.len(),c.derived.len(),start.elapsed().as_secs_f64()*1000.);
+-        Self { blocks, levels }
++        Self { blocks, levels }.index_reversed_slots()
+     }
+ 
+-    /// Place completed block outputs directly in the prover's row buffers.
+-    /// Witness imports can arrive before their owner, so all writes accumulate.
+-    pub(super) fn project_into(
++    // Rebuild offsets locally so existing serialized verifier keys stay valid.
++    fn index_reversed_slots(mut self) -> Self {
++        let bits = self.blocks.last().map_or(0, |b| b.slots.end);
++        let ranges: Vec<_> = self.blocks.iter().map(|b| b.slots.clone()).collect();
++        for block in &mut self.blocks {
++            for import in &mut block.imports {
++                if let Import::Witness(slot, reverse) = import {
++                    let s = *slot as usize;
++                    let range = &ranges[ranges.partition_point(|r| r.end <= s)];
++                    *reverse = small(bits - range.end + (s - range.start));
++                }
++            }
++        }
++        self
++    }
++
++    pub(super) fn reversed<'a>(&'a self, slots: &'a [F]) -> impl Iterator<Item = (usize, &'a [F])> {
++        self.blocks.iter().rev().map(move |b| {
++            let i = slots.len() - b.slots.end;
++            (b.slots.start, &slots[i..i + b.slots.len()])
++        })
++    }
++
++    pub(super) fn in_place(
+         &self,
+-        gate_w: impl Fn(usize) -> F,
+-        product_w: impl Fn(usize) -> F,
++        gate: impl Fn(usize) -> F,
++        product: impl Fn(usize) -> F,
+         eta: F,
+-        mut add: impl FnMut(usize, F),
+-    ) -> F {
+-        let mut scratch = Vec::new();
++    ) -> (Vec<F>, F) {
++        let bits = self.blocks.last().map_or(0, |b| b.slots.end);
++        let capacity = self
++            .blocks
++            .iter()
++            .map(|b| {
++                let offset = bits - b.slots.end;
++                offset + 1 + b.slots.len() + b.derived.len() + b.imports.len()
++            })
++            .max()
++            .unwrap_or(0);
++        let mut buffer = Vec::with_capacity(capacity.max(1));
++        buffer.push(F::ZERO);
++        let mut external = Vec::new();
+         let mut pending = vec![Vec::<(u32, F)>::new(); self.blocks.len()];
+-        let mut target = F::ZERO;
+-        for &index in self.levels.iter().flatten() {
+-            let block = &self.blocks[index];
++        let mut constant = F::ZERO;
++
++        for (i, block) in self.blocks.iter().enumerate().rev() {
+             let base = 1 + block.slots.len();
+             let end = base + block.derived.len();
+-            scratch.clear();
+-            scratch.resize(end + block.imports.len(), F::ZERO);
+-            for (offset, weight) in std::mem::take(&mut pending[index]) {
+-                scratch[base + offset as usize] += weight;
++            let start = bits - block.slots.end;
++            // Reuse the tail for derived forms. Save the preceding output
++            // while its location serves as this block's constant register.
++            buffer.truncate(start + 1);
++            buffer.resize(start + end + block.imports.len(), F::ZERO);
++            let scratch = &mut buffer[start..];
++            let previous = std::mem::replace(&mut scratch[0], F::ZERO);
++            for (offset, w) in std::mem::take(&mut pending[i]) {
++                scratch[base + offset as usize] += w;
+             }
+-            block.evaluate(&mut scratch, &gate_w, &product_w, eta);
+-            target += scratch[0];
+-            for (slot, &weight) in block.slots.clone().zip(&scratch[1..base]) {
+-                add(slot, weight);
+-            }
+-            for (&import, &weight) in block.imports.iter().zip(&scratch[end..]) {
+-                match import {
+-                    Import::Witness(slot) => add(slot as usize, weight),
+-                    Import::Derived { block, offset } => pending[block as usize].push((offset, weight)),
++
++            block.evaluate::<true, 2>(scratch, &gate, &product, eta);
++
++            block.propagate::<2>(scratch);
++
++            constant += std::mem::replace(&mut scratch[0], previous);
++            for (import, w) in block.imports.iter().zip(&scratch[end..]) {
++                match *import {
++                    Import::Witness(_, reverse) => external.push((reverse, *w)),
++                    Import::Derived { block, offset } => pending[block as usize].push((offset, *w)),
+                 }
+             }
+         }
+-        debug_assert!(pending.iter().all(Vec::is_empty));
+-        target
++        buffer.truncate(bits + 1);
++        for (i, w) in external {
++            buffer[i as usize + 1] += w;
++        }
++        (buffer, constant)
+     }
+ 
+-    pub(super) fn run(
++    pub(super) fn run<const SCALED: bool>(
+         &self,
+         c: &BinaryCircuit,
+         workers: usize,
+@@ -289,6 +387,8 @@
+         product_w: impl Fn(usize) -> F + Sync,
+         eta: F,
+     ) -> (Vec<F>, F) {
++        let width = if SCALED { WIDTH.get() } else { 1 };
++        let mode = if SCALED { XOR_MODE.get() } else { 0 };
+         let mut slots = vec![F::ZERO; c.bits];
+         let mut target = F::ZERO;
+         // Give each block exclusive access to its own slice. Imports
+@@ -303,6 +403,7 @@
+         assert!(tail.is_empty());
+         let mut pending = vec![Vec::<(u32, F)>::new(); self.blocks.len()];
+         let mut external = Vec::new();
++
+         for level in &self.levels {
+             let count = workers.min(level.len());
+             let mut jobs: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+@@ -319,7 +420,7 @@
+                     target += constant;
+                     for (imp, w) in imports {
+                         match imp {
+-                            Import::Witness(i) => external.push((i, w)),
++                            Import::Witness(i, _) => external.push((i, w)),
+                             Import::Derived { block, offset } => {
+                                 pending[block as usize].push((offset, w))
+                             }
+@@ -341,8 +442,21 @@
+                             for (offset, w) in incoming {
+                                 scratch[base + offset as usize] += w;
+                             }
+-                            block.evaluate(&mut scratch, gw, pw, eta);
++
++                            match width {
++                                2 => block.evaluate::<true, 2>(&mut scratch, gw, pw, eta),
++                                4 => block.evaluate::<true, 4>(&mut scratch, gw, pw, eta),
++                                _ => block.evaluate::<SCALED, 1>(&mut scratch, gw, pw, eta),
++                            }
++
++                            match mode {
++                                1 => block.propagate::<1>(&mut scratch),
++                                2 => block.propagate::<2>(&mut scratch),
++                                _ => block.propagate::<0>(&mut scratch),
++                            }
++
+                             dest.copy_from_slice(&scratch[1..base]);
++
+                             constant += scratch[0];
+                             imports.extend(
+                                 block
+@@ -369,6 +483,7 @@
+         for (i, w) in external {
+             slots[i as usize] += w;
+         }
++
+         (slots, target)
+     }
+ }
+@@ -383,8 +498,48 @@
+     }
+     header & PRODUCT != 0
+ }
++// Code includes a length followed by input slots. A fixed length exposes
++// each update to the compiler. Read the current weight only when all the
++// later definitions have contributed to it, even inside a run.
++#[inline(always)]
++fn xor_run<const ARITY: usize, const COUNT: usize>(
++    code: &mut &[u32],
++    j: &mut usize,
++    work: &mut [F],
++) {
++    let stride = ARITY + 1;
++    let (forms, tail) = code.split_at(stride * COUNT);
++    for k in 0..COUNT {
++        *j -= 1;
++        let w = work[*j];
++        for s in 0..ARITY {
++            work[forms[k * stride + 1 + s] as usize] += w;
++        }
++    }
++    *code = tail;
++}
++
++#[inline(always)]
++fn fixed_xor<const ARITY: usize, const GROUP: bool>(
++    code: &mut &[u32],
++    j: &mut usize,
++    work: &mut [F],
++) {
++    let stride = ARITY + 1;
++    if GROUP
++        && code.len() >= 4 * stride
++        && code[stride] == ARITY as u32
++        && code[2 * stride] == ARITY as u32
++        && code[3 * stride] == ARITY as u32
++    {
++        xor_run::<ARITY, 4>(code, j, work);
++    } else {
++        xor_run::<ARITY, 1>(code, j, work);
++    }
++}
++
+ impl Block {
+-    fn evaluate(
++    fn evaluate<const SCALED: bool, const N: usize>(
+         &self,
+         work: &mut [F],
+         gate_w: &impl Fn(usize) -> F,
+@@ -396,12 +551,32 @@
+         for page in &self.gate_pages {
+             let mut code = &page[..];
+             while !code.is_empty() {
++                // Every marked instruction is four words and consumes one
++                // product. Stop at the first other instruction or page tail.
++                if N > 1 && code.len() >= N * 4 && (0..N).all(|k| code[4 * k] & PRODUCT != 0) {
++                    let (chunk, rest) = code.split_at(4 * N);
++                    let gs: [F; N] = std::array::from_fn(|k| gate_w(i + k));
++                    let ls: [F; N] = std::array::from_fn(|k| product_w(p + k));
++                    let rs = super::binary_field::independent_products(gs, ls);
++                    // Preserve scatter order even when outputs and inputs alias.
++                    for k in 0..N {
++                        let at = 4 * k;
++                        work[(chunk[at] & !PRODUCT) as usize] += gs[k];
++                        work[chunk[at + 1] as usize] += gs[k] + ls[k] + rs[k];
++                        work[chunk[at + 2] as usize] += ls[k];
++                        work[chunk[at + 3] as usize] += rs[k];
++                    }
++                    i += N;
++                    p += N;
++                    code = rest;
++                    continue;
++                }
+                 let g = gate_w(i);
+                 i += 1;
+                 if code[0] & PRODUCT != 0 {
+                     let l = product_w(p);
+                     p += 1;
+-                    let r = l * (eta * g);
++                    let r = if SCALED { l * g } else { l * (eta * g) };
+                     let (gate, rest) = code.split_at(4);
+                     work[(gate[0] & !PRODUCT) as usize] += g;
+                     work[gate[1] as usize] += g + l + r;
+@@ -416,25 +591,108 @@
+                     let l = product_w(p);
+                     p += 1;
+                     scatter(&mut code, work, l);
+-                    scatter(&mut code, work, l * (eta * g));
++                    let r = if SCALED { l * g } else { l * (eta * g) };
++                    scatter(&mut code, work, r);
+                 }
+             }
+         }
+         assert_eq!(i, self.gates.end);
++    }
++
++    fn propagate<const MODE: usize>(&self, work: &mut [F]) {
+         let base = 1 + self.slots.len();
+         let mut j = base + self.derived.len();
+         for page in &self.derived_pages {
+             let mut code = &page[..];
+             while !code.is_empty() {
+-                j -= 1;
+-                let w = work[j];
+-                scatter(&mut code, work, w);
++                match (MODE, code[0]) {
++                    (1, 2) => fixed_xor::<2, false>(&mut code, &mut j, work),
++                    (1, 3) => fixed_xor::<3, false>(&mut code, &mut j, work),
++                    (1, 4) => fixed_xor::<4, false>(&mut code, &mut j, work),
++                    (2, 2) => fixed_xor::<2, true>(&mut code, &mut j, work),
++                    (2, 3) => fixed_xor::<3, true>(&mut code, &mut j, work),
++                    (2, 4) => fixed_xor::<4, true>(&mut code, &mut j, work),
++                    _ => {
++                        j -= 1;
++                        let w = work[j];
++                        scatter(&mut code, work, w);
++                    }
++                }
+             }
+         }
+         assert_eq!(j, base);
+     }
+ }
+ 
++#[cfg(test)]
++mod ilp_tests {
++    use super::*;
++
++    #[test]
++    fn fixed_and_grouped_xors_preserve_reverse_dependencies() {
++        for arity in 2..=4 {
++            for count in 1..=9 {
++                let mut forms = Vec::new();
++                // Form k contributes to the next weight read, so a batch
++                // that snapshots all four inputs too early will fail.
++                for k in (0..count).rev() {
++                    forms.push(arity);
++                    forms.push(8 + k);
++                    forms.extend(0..arity - 1);
++                }
++                let block = Block {
++                    slots: 0..5,
++                    gates: 0..0,
++                    product: 0,
++                    derived: 0..count as usize + 3,
++                    imports: vec![],
++                    gate_pages: vec![],
++                    derived_pages: vec![forms.into(), vec![5, 0, 1, 2, 3, 4, 1, 2, 0].into()],
++                };
++                let mut reference: Vec<_> =
++                    (0..9 + count).map(|i| F::from_bits(1_u128 << i)).collect();
++                let mut fixed = reference.clone();
++                let mut grouped = reference.clone();
++                block.propagate::<0>(&mut reference);
++                block.propagate::<1>(&mut fixed);
++                block.propagate::<2>(&mut grouped);
++                assert_eq!(fixed, reference);
++                assert_eq!(grouped, reference);
++            }
++        }
++    }
++
++    #[test]
++    fn batches_preserve_aliases_generic_products_and_tails() {
++        for count in 1..=10 {
++            let mut code = Vec::new();
++            for i in 0..count {
++                code.extend_from_slice(&[PRODUCT | (i + 1), 11, 12, i]);
++            }
++            code.extend_from_slice(&[13, PRODUCT | 1, 3, 1, 5, 1, 7, 14, 1, 1]);
++            let block = Block {
++                slots: 0..14,
++                gates: 5..7 + count as usize,
++                product: 3,
++                derived: 0..0,
++                imports: vec![],
++                gate_pages: vec![code.into()],
++                derived_pages: vec![],
++            };
++            let g = |i: usize| F::from_bits(u128::MAX.wrapping_sub(29 * i as u128));
++            let l = |i: usize| F::from_bits((1 << 127) | 17 * i as u128);
++            let mut original = [F::ONE; 15];
++            let mut two = original;
++            let mut four = original;
++            block.evaluate::<true, 1>(&mut original, &g, &l, F::ONE);
++            block.evaluate::<true, 2>(&mut two, &g, &l, F::ONE);
++            block.evaluate::<true, 4>(&mut four, &g, &l, F::ONE);
++            assert_eq!(original, two);
++            assert_eq!(original, four);
++        }
++    }
++}
++
+ // Index shared pages in traversal order. Pointer addresses never enter the file.
+ #[derive(serde::Serialize, serde::Deserialize)]
+ pub(super) struct StoredPlan {
+@@ -454,28 +712,63 @@
+ }
+ impl Plan {
+     pub(super) fn export(&self) -> StoredPlan {
+-        let mut pages=Vec::new();
+-        let mut index=HashMap::new();
+-        let mut number=|s:&Arc<[u32]>| *index.entry(s.as_ptr()).or_insert_with(||{
+-            let i=small(pages.len()); pages.push(s.clone()); i
+-        });
+-        let blocks=self.blocks.iter().map(|b| StoredBlock{
+-            slots:b.slots.clone(),gates:b.gates.clone(),product:b.product,
+-            derived:b.derived.clone(),imports:b.imports.clone(),
+-            gates_code:b.gate_pages.iter().map(&mut number).collect(),
+-            derived_code:b.derived_pages.iter().map(&mut number).collect(),
+-        }).collect();
+-        StoredPlan{pages,blocks,levels:self.levels.clone()}
++        let mut pages = Vec::new();
++        let mut index = HashMap::new();
++        let mut number = |s: &Arc<[u32]>| {
++            *index.entry(s.as_ptr()).or_insert_with(|| {
++                let i = small(pages.len());
++                pages.push(s.clone());
++                i
++            })
++        };
++        let blocks = self
++            .blocks
++            .iter()
++            .map(|b| StoredBlock {
++                slots: b.slots.clone(),
++                gates: b.gates.clone(),
++                product: b.product,
++                derived: b.derived.clone(),
++                imports: b.imports.clone(),
++                gates_code: b.gate_pages.iter().map(&mut number).collect(),
++                derived_code: b.derived_pages.iter().map(&mut number).collect(),
++            })
++            .collect();
++        StoredPlan {
++            pages,
++            blocks,
++            levels: self.levels.clone(),
++        }
+     }
+ }
+ impl StoredPlan {
+-    pub(super) fn restore(self)->Option<Plan> {
+-        let page=|i:u32| self.pages.get(i as usize).cloned();
+-        let blocks=self.blocks.into_iter().map(|b| Some(Block{
+-            slots:b.slots,gates:b.gates,product:b.product,derived:b.derived,imports:b.imports,
+-            gate_pages:b.gates_code.into_iter().map(page).collect::<Option<_>>()?,
+-            derived_pages:b.derived_code.into_iter().map(page).collect::<Option<_>>()?,
+-        })).collect::<Option<_>>()?;
+-        Some(Plan{blocks,levels:self.levels})
++    pub(super) fn restore(self) -> Option<Plan> {
++        let page = |i: u32| self.pages.get(i as usize).cloned();
++        let blocks = self
++            .blocks
++            .into_iter()
++            .map(|b| {
++                Some(Block {
++                    slots: b.slots,
++                    gates: b.gates,
++                    product: b.product,
++                    derived: b.derived,
++                    imports: b.imports,
++                    gate_pages: b.gates_code.into_iter().map(page).collect::<Option<_>>()?,
++                    derived_pages: b
++                        .derived_code
++                        .into_iter()
++                        .map(page)
++                        .collect::<Option<_>>()?,
++                })
++            })
++            .collect::<Option<_>>()?;
++        Some(
++            Plan {
++                blocks,
++                levels: self.levels,
++            }
++            .index_reversed_slots(),
++        )
+     }
+ }
+--- a/halo2/halo2_proofs/src/plonk/hinoki/binary_field.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/binary_field.rs
+@@ -184,11 +184,36 @@
+     }
+ }
+ 
++/// Expose independent PMULL operations before the dependent reductions.
++#[inline(always)]
++pub(super) fn independent_products<const N: usize>(a: [F128; N], b: [F128; N]) -> [F128; N] {
++    let parts: [[u128; 3]; N] = std::array::from_fn(|i| product_parts(a[i], b[i]));
++    parts.map(|p| F128(reduce_product(p)))
++}
++
+ /// Accumulate the three Karatsuba products before combining and reducing them.
+ #[derive(Default)]
+ pub(super) struct ProductSum([u128; 3]);
+ 
+ impl ProductSum {
++    /// Two products share one vector XOR into each of the three accumulators.
++    #[inline]
++    pub(super) fn add_pairs(&mut self, a: &[F128], b: &[F128]) {
++        assert_eq!(a.len(), b.len());
++        let (left, tail_a) = a.as_chunks::<2>();
++        let (right, tail_b) = b.as_chunks::<2>();
++        for (x, y) in left.iter().zip(right) {
++            let p = product_parts(x[0], y[0]);
++            let q = product_parts(x[1], y[1]);
++            for j in 0..3 {
++                self.0[j] = xor_three(self.0[j], p[j], q[j]);
++            }
++        }
++        if !tail_a.is_empty() {
++            self.add(tail_a[0], tail_b[0]);
++        }
++    }
++
+     #[inline(always)]
+     pub(super) fn add(&mut self, left: F128, right: F128) {
+         for (sum, product) in self.0.iter_mut().zip(product_parts(left, right)) {
+@@ -202,6 +227,33 @@
+     }
+ }
+ 
++#[inline(always)]
++#[allow(unsafe_code)]
++fn xor_three(x: u128, y: u128, z: u128) -> u128 {
++    #[cfg(all(
++        target_arch = "aarch64",
++        target_feature = "neon",
++        target_feature = "sha3"
++    ))]
++    {
++        use core::arch::aarch64::{uint64x2_t, veor3q_u64};
++        use std::mem::transmute;
++        // SAFETY: feature-gated EOR3, same-size values, all bit patterns valid.
++        unsafe {
++            let lanes = |w: u128| transmute::<u128, uint64x2_t>(w);
++            transmute::<uint64x2_t, u128>(veor3q_u64(lanes(x), lanes(y), lanes(z)))
++        }
++    }
++    #[cfg(not(all(
++        target_arch = "aarch64",
++        target_feature = "neon",
++        target_feature = "sha3"
++    )))]
++    {
++        x ^ y ^ z
++    }
++}
++
+ /// Multiply the upper half by X^7 + X^2 + X + 1. Fold the spill
+ /// into the lower limb before its carryless multiply.
+ #[cfg(all(
+@@ -314,6 +366,27 @@
+     use super::*;
+ 
+     #[test]
++    fn independent_lanes_and_paired_sums_match_reference() {
++        let a = [F128::ZERO, F128::ONE, F128(u128::MAX), F128(1 << 127)];
++        let b = [F128(37), F128(1 << 124), F128(77), F128(u128::MAX)];
++        let expected: [F128; 4] = std::array::from_fn(|i| F128(reference_product(a[i].0, b[i].0)));
++        assert_eq!(independent_products(a, b), expected);
++        assert_eq!(
++            independent_products([a[2], a[3]], [b[2], b[3]]),
++            expected[2..]
++        );
++        for n in 0..=4 {
++            let mut sum = ProductSum::default();
++            sum.add(F128::ONE, F128(31));
++            sum.add_pairs(&a[..n], &b[..n]);
++            assert_eq!(
++                sum.sum(),
++                expected[..n].iter().copied().fold(F128(31), |x, y| x + y)
++            );
++        }
++    }
++
++    #[test]
+     fn reduction_matches_each_high_monomial() {
+         let mut expected = 0x87u128;
+         for i in 0..128 {
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/binary_circuit/forward.rs
++++ /dev/null
+@@ -1,140 +0,0 @@
+-//! A read-only forward program for the lab. The verifier already has the
+-//! reverse projection plan. Neither program contains a transaction witness.
+-use super::BinaryCircuit;
+-#[cfg(not(target_os="ios"))]
+-use super::Wire;
+-use std::io::{Read,BufReader};
+-#[cfg(not(target_os="ios"))]
+-use std::io::Write;
+-
+-#[derive(Clone, Debug)]
+-pub(in crate::plonk::hinoki) struct Program {
+-    stream: std::sync::Arc<Vec<u8>>,
+-    derived: usize,
+-    flags: std::sync::Arc<[u8]>,
+-}
+-
+-type Res<T>=Result<T,&'static str>;
+-type Decoder<'a>=BufReader<zstd::stream::Decoder<'a,BufReader<&'a [u8]>>>;
+-fn open(data:&[u8])->Res<Decoder<'_>>{
+-    let mut z=zstd::stream::Decoder::new(data).map_err(|_|"program decoder")?;
+-    z.window_log_max(24).map_err(|_|"program window")?;
+-    Ok(BufReader::with_capacity(512*1024,z))
+-}
+-#[inline(always)]
+-fn word(input:&mut impl Read)->Res<u32>{
+-    let mut bytes=[0;4];
+-    input.read_exact(&mut bytes).map_err(|_|"short program")?;
+-    Ok(u32::from_le_bytes(bytes))
+-}
+-#[inline(always)]
+-fn eval(input:&mut impl Read,bits:&[bool],out:u32)->Res<bool>{
+-    let op=word(input)?;
+-    let mut sum=op&1!=0;
+-    for _ in 0..(op>>1){
+-        let wire=word(input)?;
+-        let base=if wire&1==0{out}else{bits.len() as u32};
+-        let index=base.wrapping_add(((wire as i32)>>1) as u32);
+-        sum^=*bits.get(index as usize).ok_or("program index")?;
+-    }
+-    Ok(sum)
+-}
+-impl BinaryCircuit {
+-    #[cfg(not(target_os="ios"))]
+-    pub(in crate::plonk::hinoki) fn encode_forward(&self)->Res<Vec<u8>>{
+-        if self.plan_counts.is_some() || self.bits+self.derived.len()>=1<<30{return Err("wrong graph")}
+-        let mut blob=Vec::new();
+-        blob.extend_from_slice(b"HFW1");
+-        for n in [self.gates.len(),self.products.len(),self.derived.len()]{
+-            blob.extend_from_slice(&(n as u32).to_le_bytes());
+-        }
+-        let mut flags=vec![0u8;self.gates.len().div_ceil(8)];
+-        for &g in &self.products { flags[g as usize/8]|=1<<(g%8); }
+-        blob.extend(flags);
+-        let mut z=zstd::stream::Encoder::new(&mut blob,5).map_err(|_|"program encoder")?;
+-        z.window_log(23).map_err(|_|"encoder window")?;
+-        let mut block=Vec::with_capacity(512*1024);
+-        let mut cursor=0usize;
+-        for (i,(gate,factors,through)) in self.scheduled_gates().enumerate(){
+-            let out=gate.output;
+-            block.extend_from_slice(&out.wrapping_sub(i as u32).to_le_bytes());
+-            block.extend_from_slice(&((through-cursor) as u32).to_le_bytes());
+-            let mut encode=|a:&super::Affine,pos:usize|{
+-                let count=a.span.range(&self.wide_spans).len() as u32;
+-                block.extend_from_slice(&((count<<1)|a.constant() as u32).to_le_bytes());
+-                for w in self.wires(a){
+-                    let value=match w{
+-                        Wire::Witness(n)=>n.wrapping_sub(out)<<1,
+-                        Wire::Derived(n)=>(n.wrapping_sub(pos as u32)<<1)|1,
+-                    };
+-                    block.extend_from_slice(&value.to_le_bytes());
+-                }
+-            };
+-            while cursor<through{encode(&self.derived[cursor],cursor);cursor+=1;}
+-            if let Some(pair)=factors { for a in pair {encode(a,cursor);} }
+-            encode(&gate.linear,cursor);
+-            if block.len()>=480*1024 { z.write_all(&block).map_err(|_|"write program")?;block.clear(); }
+-        }
+-        z.write_all(&block).map_err(|_|"last block")?;
+-        z.finish().map_err(|_|"finish program")?;
+-        Ok(blob)
+-    }
+-    pub(in crate::plonk::hinoki) fn attach_forward(&mut self,data:&[u8])->Res<()> {
+-        let mut input=data.strip_prefix(b"HFW1").ok_or("program version")?;
+-        let gates=word(&mut input)? as usize;
+-        let products=word(&mut input)? as usize;
+-        let derived=word(&mut input)? as usize;
+-        if self.plan_counts!=Some((gates,products)) || self.plan.get().is_none() ||
+-            self.forward.is_some() || derived>64_000_000 || self.bits+derived>=1<<30 {
+-            return Err("program shape")
+-        }
+-        let (flags,stream)=input.split_at_checked(gates.div_ceil(8)).ok_or("program flags")?;
+-        let count:usize=flags.iter().map(|b|b.count_ones() as usize).sum();
+-        let invalid_tail = gates%8 != 0 && flags.last().is_some_and(|b| *b >> (gates%8) != 0);
+-        if count!=products || invalid_tail || stream.is_empty(){return Err("product gates")}
+-        self.forward=Some(Program{stream:std::sync::Arc::new(stream.to_vec()),derived,flags:flags.into()});
+-        Ok(())
+-    }
+-    // Expand product gate indices only while folding products. The forward
+-    // evaluator below walks gates in order and can read their flags directly.
+-    pub(in crate::plonk::hinoki) fn product_indices(&self) -> std::borrow::Cow<'_, [u32]> {
+-        let Some(program) = &self.forward else {
+-            return std::borrow::Cow::Borrowed(&self.products);
+-        };
+-        let mut ids = Vec::with_capacity(self.product_count());
+-        for (i, &byte) in program.flags.iter().enumerate() {
+-            let mut active = byte;
+-            while active != 0 {
+-                ids.push((i as u32) * 8 + active.trailing_zeros());
+-                active &= active - 1;
+-            }
+-        }
+-        std::borrow::Cow::Owned(ids)
+-    }
+-    pub(super) fn evaluate_forward(&self,values:&[bool],mut record:impl FnMut([bool;2]))->Res<Vec<bool>> {
+-        let program=self.forward.as_ref().ok_or("no program")?;
+-        let mut reader=open(&program.stream)?;
+-        let mut bits=Vec::with_capacity(self.bits+program.derived);
+-        bits.resize(self.bits,false);
+-        for (&slot,&v) in self.inputs.iter().zip(values){bits[slot as usize]=v;}
+-        let mut adds=self.additions.iter().peekable();
+-        for i in 0..self.gate_count(){
+-            while let Some(a)=adds.next_if(|a|a.before_gate==i){a.evaluate(&mut bits[..self.bits]);}
+-            let out=word(&mut reader)?.wrapping_add(i as u32);
+-            if out as usize>=self.bits{return Err("output slot")}
+-            let count=word(&mut reader)? as usize;
+-            if bits.len()+count>self.bits+program.derived{return Err("derived slots")}
+-            for _ in 0..count { bits.push(eval(&mut reader,&bits,out)?); }
+-            let product=if program.flags[i/8] & (1 << (i%8)) != 0{
+-                let a=eval(&mut reader,&bits,out)?;
+-                let b=eval(&mut reader,&bits,out)?;
+-                record([a,b]);a&b
+-            }else{false};
+-            bits[out as usize]=eval(&mut reader,&bits,out)?^product;
+-        }
+-        if reader.read(&mut [0u8]).map_err(|_|"program read")?!=0{return Err("program trailing data")}
+-        for a in adds{a.evaluate(&mut bits[..self.bits]);}
+-        bits.truncate(self.bits);
+-        Ok(bits)
+-    }
+-}
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/binary_circuit/mod.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/circuit/binary_circuit/mod.rs
+@@ -8,7 +8,6 @@
+ use super::layout::CellAddress;
+ 
+ mod span;
+-mod forward;
+ pub(super) mod word_additions;
+ use span::Span;
+ 
+@@ -167,8 +166,6 @@
+ #[derive(Clone, Debug, Default)]
+ #[derive(serde::Serialize, serde::Deserialize)]
+ pub struct BinaryCircuit {
+-    #[serde(skip)]
+-    pub(in crate::plonk::hinoki) forward: Option<forward::Program>,
+     pub(in crate::plonk::hinoki) plan_counts: Option<(usize, usize)>,
+     pub(in crate::plonk::hinoki) cuts: Vec<crate::plonk::hinoki::batch::Cursor>,
+     #[serde(skip)]
+@@ -408,7 +405,6 @@
+         if values.len() != self.inputs.len() {
+             return Err("binary input length mismatch");
+         }
+-        if self.forward.is_some(){return self.evaluate_forward(values,record)}
+         // Append derived values in evaluation order so future values remain
+         // outside the initialized witness buffer.
+         let capacity = self
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/mod.rs
+@@ -526,7 +526,7 @@
+                     _ => None,
+                 })
+                 .collect();
+-            let passes = std::env::var("PASSES").ok().and_then(|v|v.parse().ok()).unwrap_or(0usize);
++            let passes = std::env::var("PASSES").map_or(0, |s| s.parse::<usize>().unwrap());
+             for _ in 0..passes {
+                 layout.inline_full_width(&pinned);
+             }
+@@ -713,7 +713,7 @@
+             return Err("wrong instance columns");
+         }
+         let mut packed = Packed::new(self.bits);
+-        let mut binary_operands = Vec::with_capacity(self.binary.product_count());
++        let mut binary_operands = Vec::with_capacity(self.binary.products.len());
+         let binary_bits = self
+             .binary
+             .evaluate_recording_products(inputs, |pair| binary_operands.push(pair))?;
+--- a/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/separated_binary.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/circuit/relation/separated_binary.rs
+@@ -134,6 +134,24 @@
+         })
+     }
+ 
++    // Projection blocks may begin or end inside a packed address block.
++    fn visit_range(&self, mut slot: usize, mut len: usize, mut visit: impl FnMut(usize, usize)) {
++        assert!(slot <= self.len && len <= self.len - slot);
++        while len != 0 {
++            let offset = slot % ADDRESS_BLOCK;
++            let mask = self.blocks[slot / ADDRESS_BLOCK].word_additions >> offset;
++            let run = if mask & 1 == 0 {
++                mask.trailing_zeros()
++            } else {
++                mask.trailing_ones()
++            };
++            let count = len.min(ADDRESS_BLOCK - offset).min(run as usize);
++            visit(self.address(slot) as usize, count);
++            slot += count;
++            len -= count;
++        }
++    }
++
+     fn address(&self, slot: usize) -> u32 {
+         assert!(slot < self.len);
+         let block = &self.blocks[slot / ADDRESS_BLOCK];
+@@ -157,6 +175,15 @@
+ }
+ 
+ impl SeparatedBinary {
++    pub(in crate::plonk::hinoki) fn visit_range(
++        &self,
++        slot: usize,
++        len: usize,
++        visit: impl FnMut(usize, usize),
++    ) {
++        self.addresses.visit_range(slot, len, visit)
++    }
++
+     pub fn address(&self, binary_slot: usize) -> usize {
+         self.addresses.address(binary_slot) as usize
+     }
+@@ -355,6 +382,29 @@
+     }
+ 
+     #[test]
++    fn subranges_match_individual_addresses_across_lane_changes() {
++        let regions: Vec<_> = (0..3 * ADDRESS_BLOCK + 5)
++            .map(|i| match i / ADDRESS_BLOCK {
++                0 => BINARY_ONLY as u8,
++                1 => WORD_ADDITION as u8,
++                _ if i % 3 == 0 => WORD_ADDITION as u8,
++                _ => BINARY_ONLY as u8,
++            })
++            .collect();
++        let map = BinaryAddresses::from_regions(&regions, 123, 1024);
++        let expected: Vec<_> = (0..regions.len())
++            .map(|i| map.address(i) as usize)
++            .collect();
++        for start in 0..=regions.len() {
++            for end in start..=regions.len() {
++                let mut actual = Vec::new();
++                map.visit_range(start, end - start, |bit, n| actual.extend(bit..bit + n));
++                assert_eq!(actual, expected[start..end]);
++            }
++        }
++    }
++
++    #[test]
+     fn binary_addresses_preserve_dense_placement() {
+         let mut regions = vec![BINARY_ONLY as u8; ADDRESS_BLOCK];
+         regions.extend([WORD_ADDITION as u8; ADDRESS_BLOCK]);
+--- a/halo2/halo2_proofs/src/plonk/hinoki/mod.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/mod.rs
+@@ -19,7 +19,14 @@
+ pub use instance::{InstanceShape, InstanceValue};
+ pub use proof::{HinokiKey, HinokiProof, OpeningProfile};
+ 
++/// Verifier benchmark switch for batched weight frames and buffered mixer reads.
++pub fn beep_mode(mode: usize) {
++    assert!(mode <= 2);
++    BEEP_MODE.set(mode);
++}
++
+ std::thread_local! {
++    pub(crate) static BEEP_MODE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+     pub(crate) static POLICY: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+     pub(crate) static PARALLEL_DERIVED: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+ }
+@@ -70,4 +77,47 @@
+ }
+ 
+ mod batch;
+-pub use batch::{projection_benchmark, projection_ns};
++
++/// Run a prepared-key verifier with one projection worker and batched
++/// BLAKE2s transcript writes. Restore the previous thread settings on exit.
++pub fn with_optimized_verifier<T>(verify: impl FnOnce() -> T) -> T {
++    struct Restore(usize);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            BEEP_MODE.set(self.0);
++        }
++    }
++    let _previous = Restore(BEEP_MODE.replace(1));
++    batch::with_in_place_verifier(verify)
++}
++
++#[cfg(test)]
++#[test]
++fn optimized_verifier_restores_thread_settings() {
++    let old = (
++        BEEP_MODE.get(),
++        batch::OPTIONS.get(),
++        batch::RESCALE.get(),
++        batch::WIDTH.get(),
++    );
++    with_optimized_verifier(|| {
++        assert_eq!(BEEP_MODE.get(), 1);
++        assert_eq!(batch::OPTIONS.get(), (1, false));
++        assert!(batch::RESCALE.get());
++        assert_eq!(batch::single_worker_mode(1), 1);
++        assert_eq!(batch::single_worker_mode(2), 0);
++    });
++    assert_eq!(
++        old,
++        (
++            BEEP_MODE.get(),
++            batch::OPTIONS.get(),
++            batch::RESCALE.get(),
++            batch::WIDTH.get()
++        )
++    );
++}
++pub use batch::{
++    memory_mode, projection_benchmark, projection_ns, rescale_projection, simd_width,
++    with_in_place_verifier, xor_mode,
++};
+--- a/halo2/halo2_proofs/src/plonk/hinoki/pcs/beep/compact_mask.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/pcs/beep/compact_mask.rs
+@@ -23,7 +23,11 @@
+ impl Layout {
+     /// Select distinct pads within each lane and exclude pads in that lane.
+     /// Mixing starts at the block boundary at or below the first data word.
+-    fn visit(&self, seed: &Hash, mut mix: impl FnMut(usize, usize, F)) -> Option<()> {
++    fn visit<const BUFFERED: bool>(
++        &self,
++        seed: &Hash,
++        mut mix: impl FnMut(usize, usize, F),
++    ) -> Option<()> {
+         let start = self.words.checked_sub(self.active)?;
+         let first_block = start - start % self.final_lanes;
+         if first_block < PAD_WORDS {
+@@ -32,6 +36,26 @@
+         let mut hash = crate::plonk::hinoki::suite::domain("Halo2 BEEP compact mixer v1");
+         hash.update(seed);
+         let mut stream = crate::plonk::hinoki::suite::expand(&hash);
++        let mut buf = [0u8; 8192];
++        let mut offset = buf.len();
++        let mut read = |mut out: &mut [u8]| {
++            if !BUFFERED {
++                stream.fill(out);
++                return;
++            }
++            // Keep carry-over bytes even when a scale straddles two fills.
++            // A rejected zero scale must consume another full field.
++            while !out.is_empty() {
++                if offset == buf.len() {
++                    stream.fill(&mut buf);
++                    offset = 0;
++                }
++                let n = (buf.len() - offset).min(out.len());
++                out[..n].copy_from_slice(&buf[offset..offset + n]);
++                offset += n;
++                out = &mut out[n..];
++            }
++        };
+         let mut available = Vec::with_capacity(PAD_WORDS);
+         for lane in 0..self.final_lanes {
+             available.clear();
+@@ -40,12 +64,12 @@
+             for (i, pos) in (first..self.words).step_by(self.final_lanes).enumerate() {
+                 let remaining = available.len().checked_sub(i).filter(|&n| n > 0)?;
+                 let mut bytes = [0; 8];
+-                stream.fill(&mut bytes);
++                read(&mut bytes);
+                 let j = i + (u64::from_le_bytes(bytes) % remaining as u64) as usize;
+                 available.swap(i, j);
+                 let scale = loop {
+                     let mut bytes = [0; size_of::<F>()];
+-                    stream.fill(&mut bytes);
++                    read(&mut bytes);
+                     let scale = F::from_bytes(bytes);
+                     if scale != F::ZERO {
+                         break scale;
+@@ -65,7 +89,7 @@
+         let mut message = random_fields(PAD_WORDS)?;
+         message.resize(self.words, F::ZERO);
+         let start = self.words - self.active;
+-        self.visit(seed, |pos, pad, scale| {
++        self.visit::<false>(seed, |pos, pad, scale| {
+             // Words below `start` complete a block and hold no data.
+             let word = pos.checked_sub(start).map_or(F::ZERO, |i| data[i]);
+             message[pos] = word + scale * message[pad];
+@@ -74,6 +98,14 @@
+     }
+ 
+     pub(super) fn extend_weights(&self, weights: &[F], seed: &Hash) -> Option<Vec<F>> {
++        self.extend_impl::<false>(weights, seed)
++    }
++
++    pub(super) fn extend_impl<const BUFFERED: bool>(
++        &self,
++        weights: &[F],
++        seed: &Hash,
++    ) -> Option<Vec<F>> {
+         let (weights, unused) = weights.split_at_checked(self.active)?;
+         if unused.iter().any(|&weight| weight != F::ZERO) {
+             return None;
+@@ -81,7 +113,7 @@
+         let start = self.words - self.active;
+         let mut result = vec![F::ZERO; self.words];
+         result[start..].copy_from_slice(weights);
+-        self.visit(seed, |pos, pad, scale| {
++        self.visit::<BUFFERED>(seed, |pos, pad, scale| {
+             if let Some(i) = pos.checked_sub(start) {
+                 result[pad] += scale * weights[i];
+             }
+@@ -105,7 +137,7 @@
+         let seed = [42; 32];
+         let mut seen = vec![vec![false; PAD_WORDS]; layout.final_lanes];
+         layout
+-            .visit(&seed, |pos, pad, scale| {
++            .visit::<false>(&seed, |pos, pad, scale| {
+                 let lane = pos % layout.final_lanes;
+                 assert_ne!(pad % layout.final_lanes, lane);
+                 assert_ne!(scale, F::ZERO);
+@@ -139,7 +171,7 @@
+         let seed = [7; 32];
+         let mut mixed = vec![false; layout.words];
+         layout
+-            .visit(&seed, |pos, _, _| {
++            .visit::<false>(&seed, |pos, _, _| {
+                 assert!(!std::mem::replace(&mut mixed[pos], true));
+             })
+             .unwrap();
+@@ -157,7 +189,7 @@
+         let physical = layout.extend_weights(&weights, &seed).unwrap();
+         // The added words hold a scaled pad and carry no opening weight.
+         layout
+-            .visit(&seed, |pos, pad, scale| {
++            .visit::<false>(&seed, |pos, pad, scale| {
+                 if pos < start {
+                     assert_eq!(message[pos], scale * message[pad]);
+                     assert_eq!(physical[pos], F::ZERO);
+@@ -170,3 +202,37 @@
+         assert_eq!(dot(&physical, &message), dot(&weights, &values));
+     }
+ }
++
++#[cfg(test)]
++mod buffered_tests {
++    use super::*;
++
++    #[test]
++    fn same_pad_and_scale_stream_across_buffer_boundaries() {
++        let layout = Layout {
++            active: 5761,
++            words: 8192,
++            final_lanes: 128,
++        };
++        for seed in [[0; 32], [11; 32], [255; 32]] {
++            let mut original = Vec::new();
++            layout
++                .visit::<false>(&seed, |i, j, f| original.push((i, j, f)))
++                .unwrap();
++            let mut expected = original.into_iter();
++            layout
++                .visit::<true>(&seed, |i, j, f| {
++                    assert_eq!(expected.next(), Some((i, j, f)));
++                })
++                .unwrap();
++            assert_eq!(expected.next(), None);
++            let mut weights = vec![F::ONE; layout.active + 1];
++            assert!(layout.extend_impl::<true>(&weights, &seed).is_none());
++            weights[layout.active] = F::ZERO;
++            assert_eq!(
++                layout.extend_impl::<true>(&weights, &seed),
++                layout.extend_weights(&weights, &seed)
++            );
++        }
++    }
++}
+--- a/halo2/halo2_proofs/src/plonk/hinoki/pcs/beep/mod.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/pcs/beep/mod.rs
+@@ -676,9 +676,26 @@
+         mut weights,
+         target,
+     } = statement;
+-    weights = policy
+-        .mask_layout()
+-        .extend_weights(&weights, &binding.mixer_seed)?;
++    use crate::plonk::hinoki::{mark, BEEP_MODE};
++    let mode = if witness.is_none() {
++        BEEP_MODE.get()
++    } else {
++        0
++    };
++    let layout = policy.mask_layout();
++    weights = if mode == 2 {
++        let buffered = layout.extend_impl::<true>(&weights, &binding.mixer_seed)?;
++        if crate::plonk::hinoki::batch::OPTIONS.get().1 {
++            assert_eq!(
++                buffered,
++                layout.extend_weights(&weights, &binding.mixer_seed)?
++            );
++        }
++        buffered
++    } else {
++        layout.extend_weights(&weights, &binding.mixer_seed)?
++    };
++    mark("beep_mask");
+     if weights.len() != 1 << policy.packed_log {
+         return None;
+     }
+@@ -689,10 +706,16 @@
+     policy.bind_policy(&mut transcript.challenger, root, &binding.mixer_seed);
+     transcript.challenger.absorb_slice(&binding.values);
+     transcript.challenger.absorb_slice(&context);
+-    for &weight in &weights {
+-        transcript.challenger.absorb_slice(&weight.to_bytes());
++    mark("beep_setup");
++    if mode == 0 {
++        for &weight in &weights {
++            transcript.challenger.absorb_slice(&weight.to_bytes());
++        }
++    } else {
++        transcript.challenger.absorb_framed_weights(&weights);
+     }
+     transcript.challenger.absorb_slice(&target.to_bytes());
++    mark("beep_transcript");
+     let pins = policy.binding_weights(root, &basis, &binding.mixer_seed);
+     let pin_claims: Vec<_> = binding
+         .values
+--- a/halo2/halo2_proofs/src/plonk/hinoki/proof/keygen.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/proof/keygen.rs
+@@ -20,21 +20,6 @@
+ };
+ 
+ impl HinokiKey {
+-    /// Export only static forward instructions, for a pinned laboratory circuit.
+-    #[cfg(not(target_os="ios"))]
+-    pub fn forward_package(&self)->Result<Vec<u8>,&'static str>{
+-        self.relation.binary.encode_forward()
+-    }
+-    /// The caller supplies an independent package pin from its signed build.
+-    pub fn attach_forward_package(&mut self, bytes:&[u8], pin:[u8;32], key:[u8;32])->Result<(),&'static str>{
+-        if self.key_digest()!=key || *blake2s_simd::blake2s(bytes).as_array()!=pin {return Err("wrong circuit program")}
+-        self.relation.binary.attach_forward(bytes)
+-    }
+-    /// Retain only the common verification data after proving.
+-    pub fn release_forward(&mut self){
+-        if self.relation.binary.forward.take().is_some(){self.relation.binary.products=Vec::new();}
+-    }
+-
+     /// Compile a compact masked proof with hash-only columns outside the
+     /// arithmetic opening. Keep the word additions in the arithmetic prefix
+     /// and check hash bindings as bit equalities in the binary opening.
+--- a/halo2/halo2_proofs/src/plonk/hinoki/proof/prover.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/proof/prover.rs
+@@ -26,7 +26,7 @@
+         instance: &[&[Fp]],
+         inputs: &[bool],
+     ) -> Result<HinokiProof, String> {
+-        if self.relation.binary.plan_counts.is_some() && self.relation.binary.forward.is_none() {
++        if self.relation.binary.plan_counts.is_some() {
+             return Err("This benchmark key is verification-only".into());
+         }
+         stage("fp64 synthesis start");
+--- a/halo2/halo2_proofs/src/plonk/hinoki/proof/reductions/binary_sumcheck.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/proof/reductions/binary_sumcheck.rs
+@@ -44,13 +44,12 @@
+     };
+     let weights = GateWeights::factored(&point);
+     let mut masks = MaskState::new(layout, prover.map(|(_, masks)| masks));
+-    if prover.is_some_and(|(operands, _)| operands.len() != relation.product_count()) {
++    if prover.is_some_and(|(operands, _)| operands.len() != relation.products.len()) {
+         return None;
+     }
+-    let product_ids = relation.product_indices();
+     let source = prover.map(|(operands, _)| ProductSource {
+         operands,
+-        gates: &product_ids,
++        gates: &relation.products,
+         weights: &weights,
+     });
+     let initial = source.as_ref().map(ProductSource::first_round);
+@@ -85,7 +84,6 @@
+         )
+     });
+     drop(tables);
+-    drop(product_ids);
+     let [left, right] = masks.children(exchange, 0, clear)?;
+     masks.product(exchange, 0, &left, &right, &claim)?;
+     let eta = exchange.scalar()?;
+@@ -130,7 +128,12 @@
+ 
+     #[inline]
+     fn at(&self, i: usize) -> Gf {
+-        self.lo[i & (self.lo.len() - 1)] * self.hi[i >> self.split]
++        self.at_with_hi(i, &self.hi)
++    }
++
++    #[inline]
++    fn at_with_hi(&self, i: usize, hi: &[Gf]) -> Gf {
++        self.lo[i & (self.lo.len() - 1)] * hi[i >> self.split]
+     }
+ }
+ 
+@@ -281,7 +284,10 @@
+ /// The verifier can evaluate these coefficients in slot order at the terminal
+ /// point, after all opening sumcheck challenges are known.
+ pub(in crate::plonk::hinoki) struct BinaryWeights<'a> {
++    // Applies only to the deferred slots. Bindings have their original scale.
++    slot_inverse: Option<Gf>,
+     slots: Vec<Gf>,
++    reverse_plan: Option<&'a crate::plonk::hinoki::batch::Plan>,
+     evaluation: Option<BinaryEvaluation<'a>>,
+     start: usize,
+     bindings: Option<BindingWeights<'a>>,
+@@ -300,6 +306,20 @@
+     }
+ 
+     fn for_each_run(&self, mut visit: impl FnMut(usize, &[Gf])) {
++        if let Some(plan) = self.reverse_plan {
++            for (slot, mut block) in plan.reversed(&self.slots[1..]) {
++                if let Some(b) = &self.bindings {
++                    b.placement.visit_range(slot, block.len(), |bit, n| {
++                        let (head, rest) = block.split_at(n);
++                        visit(bit, head);
++                        block = rest;
++                    });
++                } else {
++                    visit(self.start + slot, block);
++                }
++            }
++            return;
++        }
+         let mut weights = self.slots.as_slice();
+         self.for_each_address(weights.len(), |bit, len| {
+             let (run, rest) = weights.split_at(len);
+@@ -336,21 +356,36 @@
+             crate::plonk::hinoki::mark("traversal_and_free");
+             result
+         } else {
++            let paired =
++                self.slot_inverse.is_some() && crate::plonk::hinoki::batch::WIDTH.get() > 1;
+             self.for_each_run(|mut bit, mut coefficients| {
+                 while !coefficients.is_empty() {
+                     let row = bit & row_mask;
+                     let len = coefficients.len().min(rows.len() - row);
+                     let sum = &mut sums[bit >> row_log];
+-                    for (&coefficient, &weight) in
+-                        coefficients[..len].iter().zip(&rows[row..row + len])
+-                    {
+-                        sum.add(coefficient, weight);
++                    if paired {
++                        sum.add_pairs(&coefficients[..len], &rows[row..row + len]);
++                    } else {
++                        for (&coefficient, &weight) in
++                            coefficients[..len].iter().zip(&rows[row..row + len])
++                        {
++                            sum.add(coefficient, weight);
++                        }
+                     }
+                     coefficients = &coefficients[len..];
+                     bit += len;
+                 }
+             });
+-            Gf::ZERO
++            if let Some(inverse) = self.slot_inverse {
++                // Restore the projection once, before adding independent bindings.
++                let mut projected = ProductSum::default();
++                for (sum, &column) in sums.iter_mut().zip(columns) {
++                    projected.add(std::mem::take(sum).sum(), column);
++                }
++                projected.sum() * inverse
++            } else {
++                Gf::ZERO
++            }
+         };
+         if let Some(bindings) = &self.bindings {
+             bindings.apply(|bit, coefficient| {
+@@ -718,6 +753,10 @@
+     }
+ }
+ 
++fn slot_inverse(enabled: bool, eta: Gf) -> Option<Gf> {
++    (enabled && eta != Gf::ZERO).then(|| eta.inverse())
++}
++
+ fn project<'a>(
+     relation: &'a BinaryCircuit,
+     start: usize,
+@@ -748,7 +787,7 @@
+     use crate::plonk::hinoki::batch::{Plan, OPTIONS};
+     let (workers, audit) = OPTIONS.get();
+     if relation.plan_counts.is_some()
+-        && (workers == 0 || (!verifier && relation.forward.is_none()) || audit || relation.plan.get().is_none())
++        && (workers == 0 || !verifier || audit || relation.plan.get().is_none())
+     {
+         return None;
+     }
+@@ -766,7 +805,9 @@
+         }
+         return Some(SumClaimGf::deferred(
+             BinaryWeights {
++                slot_inverse: None,
+                 slots: Vec::new(),
++                reverse_plan: None,
+                 evaluation: Some(evaluation),
+                 start,
+                 bindings,
+@@ -774,53 +815,57 @@
+             },
+             target,
+         ));
+-    }
+-
+-    if !verifier && workers == 1 && !audit {
+-        let plan = relation.plan.get_or_init(|| std::sync::Arc::new(Plan::compile(relation)));
+-        let mut coefficients = Projection {
+-            rows: columns.clone().map(|_| vec![Gf::ZERO; rows]).collect(),
+-            row_log: shape.log_rows(),
+-            first_bit: columns.start * rows,
+-        };
+-        let address = |slot| placement.map_or_else(|| start + slot, |p| p.address(slot));
+-        let constant = plan.project_into(
+-            |i| weights.at(i),
+-            |i| product_weights.at(i),
+-            eta,
+-            |slot, weight| coefficients.add_bit(address(slot), weight),
+-        );
+-        #[cfg(not(target_os = "ios"))]
+-        if std::env::var_os("CHECK_COEFFICIENTS").is_some() {
+-            let (prior, old_constant) = plan.run(relation,1,|i| weights.at(i),|i| product_weights.at(i),eta);
+-            assert!(old_constant==constant);
+-            for (slot, &weight) in prior.iter().enumerate() {
+-                let location = address(slot) - coefficients.first_bit;
+-                assert!(weight == coefficients.rows[location / rows][location % rows]);
+-            }
+-            eprintln!("Matched all {} coefficients and constant",prior.len());
+-        }
+-        target += constant;
+-        if let Some(bindings) = bindings {
+-            target += bindings.apply(|bit, weight| coefficients.add_bit(bit, weight));
+-        }
+-        return finish_projection(shape, columns, coefficients, target);
+     }
+ 
+     // Collect the slot coefficients once. Preserve upstream's delayed row and
+     // column evaluation, transcript order, binding weights and proof format.
++    let inverse = slot_inverse(
++        verifier && workers != 0 && crate::plonk::hinoki::batch::RESCALE.get(),
++        eta,
++    );
++    let mode = crate::plonk::hinoki::batch::single_worker_mode(workers);
++    let mut reverse_plan = None;
+     let planned = if workers != 0 {
+         let clock = std::time::Instant::now();
+         let plan = relation
+             .plan
+             .get_or_init(|| std::sync::Arc::new(Plan::compile(relation)));
+-        let (slots, constant) = plan.run(
+-            relation,
+-            workers,
+-            |i| weights.at(i),
+-            |i| product_weights.at(i),
+-            eta,
+-        );
++        let (slots, constant) = if let Some(inv) = inverse {
++            // The original triplet is (g, l, l * eta * g), where l already
++            // includes one eta. Multiply both factored tables by one extra
++            // eta so the new triplet (G, L, L * G) scales all three equally.
++            let mut gate_hi = weights.hi.clone();
++            let mut product_hi = product_weights.hi.clone();
++            for entry in gate_hi.iter_mut().chain(&mut product_hi) {
++                *entry *= eta;
++            }
++            let gate = |i| weights.at_with_hi(i, &gate_hi);
++            let product = |i| product_weights.at_with_hi(i, &product_hi);
++            let (slots, scaled_constant) = if mode == 1 {
++                let (slots, value) = plan.in_place(gate, product, eta);
++                if audit {
++                    let mut normal = vec![Gf::ZERO; relation.bits];
++                    for (start, block) in plan.reversed(&slots[1..]) {
++                        normal[start..start + block.len()].copy_from_slice(block);
++                    }
++                    (normal, value)
++                } else {
++                    reverse_plan = Some(plan.as_ref());
++                    (slots, value)
++                }
++            } else {
++                plan.run::<true>(relation, workers, gate, product, eta)
++            };
++            (slots, scaled_constant * inv)
++        } else {
++            plan.run::<false>(
++                relation,
++                workers,
++                |i| weights.at(i),
++                |i| product_weights.at(i),
++                eta,
++            )
++        };
+         crate::plonk::hinoki::batch::ELAPSED.set(clock.elapsed().as_nanos() as u64);
+         Some((slots, constant))
+     } else {
+@@ -882,7 +927,14 @@
+         if audit {
+             let expected = reference();
+             assert_eq!(expected.1, result.1, "constant");
+-            assert!(expected.0 == result.0, "binary slot mismatch");
++            if let Some(inv) = inverse {
++                assert_eq!(expected.0.len(), result.0.len());
++                for (i, (&original, &scaled)) in expected.0.iter().zip(&result.0).enumerate() {
++                    assert_eq!(original, scaled * inv, "binary slot {i}");
++                }
++            } else {
++                assert!(expected.0 == result.0, "binary slot mismatch");
++            }
+         }
+         result
+     } else {
+@@ -895,7 +947,9 @@
+         }
+         return Some(SumClaimGf::deferred(
+             BinaryWeights {
++                slot_inverse: inverse,
+                 slots: binary_coefficients,
++                reverse_plan,
+                 evaluation: None,
+                 start,
+                 bindings,
+@@ -905,7 +959,10 @@
+         ));
+     }
+     let binary = BinaryWeights {
++        slot_inverse: None,
++
+         slots: binary_coefficients,
++        reverse_plan: None,
+         evaluation: None,
+         start,
+         bindings,
+@@ -923,15 +980,6 @@
+         target += bindings.apply(|bit, weight| coefficients.add_bit(bit, weight));
+     }
+ 
+-    finish_projection(shape, columns, coefficients, target)
+-}
+-
+-fn finish_projection<'a>(
+-    shape: &Shape,
+-    columns: std::ops::Range<usize>,
+-    coefficients: Projection,
+-    target: Gf,
+-) -> Option<SumClaimGf<'a>> {
+     // Move the row buffers into the factored opening without copying them.
+     let mut terms = Vec::with_capacity(coefficients.rows.len());
+     for (column, row_weights) in columns.zip(coefficients.rows) {
+@@ -1032,7 +1080,9 @@
+             expected += coefficient * rows[bit % rows.len()] * columns[bit / rows.len()];
+         }
+         let mut weights = BinaryWeights {
++            slot_inverse: None,
+             slots,
++            reverse_plan: None,
+             evaluation: None,
+             start,
+             bindings: None,
+@@ -1041,6 +1091,14 @@
+         let beta = Gf::from_bits(31);
+         weights.scale(beta);
+         assert_eq!(weights.evaluate(&rows, &columns), expected * beta);
++        assert_eq!(slot_inverse(true, Gf::ZERO), None);
++        assert_eq!(slot_inverse(false, beta), None);
++        let eta = Gf::from_bits(17);
++        weights.slot_inverse = slot_inverse(true, eta);
++        for coefficient in &mut weights.slots {
++            *coefficient *= eta;
++        }
++        assert_eq!(weights.evaluate(&rows, &columns), expected * beta);
+     }
+ 
+     #[test]
+--- a/halo2/halo2_proofs/src/plonk/hinoki/transcript/mod.rs
++++ b/halo2/halo2_proofs/src/plonk/hinoki/transcript/mod.rs
+@@ -4,6 +4,26 @@
+ 
+ pub(super) struct Blake2sTranscript(blake2s_simd::State);
+ 
++// Preserve a separate absorb marker and little-endian length for every
++// field. Batch only the writes to BLAKE2s, with no intervening challenges.
++const FIELD_BYTES: usize = 16;
++const FRAME_BYTES: usize = 1 + 8 + FIELD_BYTES;
++const FRAMES: usize = 512;
++
++fn framed_batches(values: &[F128], mut write: impl FnMut(&[u8])) {
++    let mut buffer = [0u8; FRAME_BYTES * FRAMES];
++    for frame in buffer.chunks_exact_mut(FRAME_BYTES) {
++        frame[1..9].copy_from_slice(&(FIELD_BYTES as u64).to_le_bytes());
++    }
++    for values in values.chunks(FRAMES) {
++        let used = &mut buffer[..FRAME_BYTES * values.len()];
++        for (frame, value) in used.chunks_exact_mut(FRAME_BYTES).zip(values) {
++            frame[9..].copy_from_slice(&value.to_bytes());
++        }
++        write(used);
++    }
++}
++
+ impl Blake2sTranscript {
+     pub(super) fn new() -> Self {
+         Self::with_domain("Halo2 BitZ circuit proof v1")
+@@ -20,6 +40,12 @@
+             .update(message);
+     }
+ 
++    pub(super) fn absorb_framed_weights(&mut self, weights: &[F128]) {
++        framed_batches(weights, |bytes| {
++            self.0.update(bytes);
++        });
++    }
++
+     pub(super) fn fill_sampling_bytes(&mut self, bytes: &mut [u8]) {
+         self.0
+             .update(&[1])
+@@ -67,3 +93,36 @@
+         })
+     }
+ }
++
++#[cfg(test)]
++mod framing_tests {
++    use super::*;
++
++    #[test]
++    fn frames_match_bytes_and_following_challenges() {
++        for count in [0, 1, FRAMES - 1, FRAMES, FRAMES + 1, 2 * FRAMES + 7, 131072] {
++            let fields: Vec<_> = (0..count)
++                .map(|i| F128::from_bits((i as u128).wrapping_mul(u128::MAX / 37)))
++                .collect();
++            let mut original = Blake2sTranscript::new();
++            let mut batched = Blake2sTranscript::new();
++            original.absorb_slice(b"prefix");
++            batched.absorb_slice(b"prefix");
++            let mut expected = Vec::new();
++            for f in &fields {
++                let v = f.to_bytes();
++                expected.push(0);
++                expected.extend_from_slice(&(v.len() as u64).to_le_bytes());
++                expected.extend_from_slice(&v);
++                original.absorb_slice(&v);
++            }
++            let mut actual = Vec::new();
++            framed_batches(&fields, |chunk| actual.extend_from_slice(chunk));
++            assert!(actual == expected);
++            batched.absorb_framed_weights(&fields);
++            original.absorb_slice(b"suffix");
++            batched.absorb_slice(b"suffix");
++            assert_eq!(original.fields(4), batched.fields(4));
++        }
++    }
++}
+--- a/meter/Cargo.toml
++++ b/meter/Cargo.toml
+@@ -2,6 +2,3 @@
+ name = "meter"
+ version = "0.1.0"
+ edition = "2021"
+-
+-[dependencies]
+-libc = "0.2"
+--- a/meter/src/lib.rs
++++ b/meter/src/lib.rs
+@@ -11,48 +11,11 @@
+ #[global_allocator]
+ static ALLOC: Meter = Meter;
+ 
+-// Only page-aligned, anonymous regions owned by this library use the VM path.
+-// Apple platforms have page sizes of at least 4096 bytes. Larger alignment
+-// requests stay with System. Use the same layout decision on every free.
+-fn mapped(layout: Layout) -> bool {
+-    cfg!(target_vendor = "apple") && layout.size() >= 256 * 1024 && layout.align() <= 4096
+-}
+-
+-unsafe fn reserve(layout: Layout, zero: bool) -> *mut u8 {
+-    if !mapped(layout) {
+-        return if zero {
+-            System.alloc_zeroed(layout)
+-        } else {
+-            System.alloc(layout)
+-        };
+-    }
+-    // Anonymous pages start zero-filled. No file or persistent storage is used.
+-    let ptr = libc::mmap(
+-        std::ptr::null_mut(),
+-        layout.size(),
+-        libc::PROT_READ | libc::PROT_WRITE,
+-        libc::MAP_PRIVATE | libc::MAP_ANON,
+-        -1,
+-        0,
+-    );
+-    if ptr == libc::MAP_FAILED {
+-        std::ptr::null_mut()
+-    } else {
+-        ptr.cast()
+-    }
+-}
+-
+-unsafe fn release(ptr: *mut u8, layout: Layout) {
+-    if mapped(layout) {
+-        // The pointer and length are those of the original, unshared mapping.
+-        libc::munmap(ptr.cast(), layout.size());
+-    } else {
+-        System.dealloc(ptr, layout);
+-    }
+-}
++// Forward every allocation unchanged to System. Count requested payload
++// bytes only. The benchmark reads the counter around each synchronous drop.
+ unsafe impl GlobalAlloc for Meter {
+     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+-        let p = reserve(layout, false);
++        let p = System.alloc(layout);
+         if !p.is_null() {
+             increase(layout.size());
+         }
+@@ -60,7 +23,7 @@
+     }
+ 
+     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+-        let p = reserve(layout, true);
++        let p = System.alloc_zeroed(layout);
+         if !p.is_null() {
+             increase(layout.size());
+         }
+@@ -68,24 +31,11 @@
+     }
+ 
+     unsafe fn dealloc(&self, p: *mut u8, layout: Layout) {
+-        release(p, layout);
++        System.dealloc(p, layout);
+         LIVE.fetch_sub(layout.size(), Relaxed);
+     }
+ 
+     unsafe fn realloc(&self, p: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+-        let Ok(next) = Layout::from_size_align(size, layout.align()) else {
+-            return std::ptr::null_mut();
+-        };
+-        if mapped(layout) || mapped(next) {
+-            // Keep the original allocation valid if the replacement fails.
+-            // Count both buffers while they coexist during the copy.
+-            let q = self.alloc(next);
+-            if !q.is_null() {
+-                std::ptr::copy_nonoverlapping(p, q, size.min(layout.size()));
+-                self.dealloc(p, layout);
+-            }
+-            return q;
+-        }
+         let q = System.realloc(p, layout, size);
+         if !q.is_null() {
+             if size >= layout.size() {
+@@ -116,34 +66,11 @@
+     MAX_LIVE.swap(0, Relaxed) - before
+ }
+ 
+-static STAGE: AtomicUsize = AtomicUsize::new(0);
+-pub fn mark(label: &str) {
+-    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+-    let t = START
+-        .get_or_init(std::time::Instant::now)
+-        .elapsed()
+-        .as_secs_f64();
+-    let now = live();
+-    let peak = STAGE.swap(now, Relaxed);
+-    eprintln!(
+-        "stage,{label},{t:.4},{:.2},{:.2}",
+-        now as f64 / 1048576.,
+-        peak as f64 / 1048576.
+-    );
++static STAGE: AtomicUsize=AtomicUsize::new(0);
++pub fn mark(label:&str) {
++    static START:std::sync::OnceLock<std::time::Instant>=std::sync::OnceLock::new();
++    let t=START.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
++    let now=live();
++    let peak=STAGE.swap(now,Relaxed);
++    eprintln!("stage,{label},{t:.4},{:.2},{:.2}",now as f64/1048576.,peak as f64/1048576.);
+ }
+-
+-#[cfg(test)]
+-mod tests {
+-    #[test]
+-    fn preserves_data_across_large_and_small_allocations() {
+-        let mut bytes = vec![0x5au8; 1024];
+-        bytes.resize(300_001, 0x88);
+-        bytes.resize(600_005, 0xff);
+-        assert!(bytes[1024..300_001].iter().all(|&x| x == 0x88));
+-        assert!(bytes[300_001..].iter().all(|&x| x == 0xff));
+-        bytes.truncate(1024);
+-        bytes.shrink_to_fit();
+-        assert_eq!(bytes, vec![0x5a; 1024]);
+-        assert!(vec![0u64; 65536].into_iter().all(|n| n == 0));
+-    }
+-}
+--- a/orchard/src/circuit.rs
++++ b/orchard/src/circuit.rs
+@@ -1417,7 +1417,7 @@
+ #[cfg(feature = "recovery-circuit")]
+ mod recovery;
+ #[cfg(feature="recovery-circuit")]
+-pub use recovery::prove_397;
++pub use recovery::{verify_397,release_397};
+ 
+ /// A checked fixture for benchmarking the experimental Ironwood recovery prover.
+ #[cfg(feature = "recovery-circuit")]
+--- a/orchard/src/circuit/recovery.rs
++++ b/orchard/src/circuit/recovery.rs
+@@ -138,7 +138,7 @@
+ mod payment;
+ mod prf_expand;
+ mod proof;
+-pub use proof::prove_397;
++pub use proof::{verify_397,release_397};
+ mod testing;
+ mod tree;
+ 
+--- a/orchard/src/circuit/recovery/proof.rs
++++ b/orchard/src/circuit/recovery/proof.rs
+@@ -223,7 +223,7 @@
+ }
+ 
+ mod joined;
+-pub use joined::prove_397;
++pub use joined::{verify_397,release_397};
+ 
+ fn instance_columns() -> Vec<Vec<InstanceValue>> {
+     let mut columns = vec![Vec::new(); INSTANCE_COLUMNS];
+--- a/orchard/src/circuit/recovery/proof/binary.rs
++++ b/orchard/src/circuit/recovery/proof/binary.rs
+@@ -38,8 +38,8 @@
+ #[derive(Debug)]
+ #[derive(Default)]
+ pub(super) struct Recipe {
+-    pub(super) input_count: usize,
+-    pub(super) hash_bytes: Vec<usize>,
++    input_count: usize,
++    hash_bytes: Vec<usize>,
+ }
+ 
+ /// Bind both membership paths to the field circuit, and add every delegated hash,
+--- a/orchard/src/circuit/recovery/proof/cache402.rs
++++ b/orchard/src/circuit/recovery/proof/cache402.rs
+@@ -25,8 +25,11 @@
+     }
+     (out.len()==expected && lo.len()==0 && hi.len()==0).then_some(out)
+ }
+-use std::{path::Path,io::{Read,Write}};
++use std::{path::Path,io::{Read,Write},sync::Mutex};
+ use alloc::vec::Vec;
++static ACTIVE: Mutex<Option<RecoveryKey>>=Mutex::new(None);
++/// Release the sole in-memory verifier after the last request completes.
++pub fn release_397(){if let Ok(mut guard)=ACTIVE.lock(){guard.take();}}
+ fn read_pinned(path:&Path,len:usize,digest:[u8;32])->Option<Vec<u8>> {
+     let f=std::fs::File::open(path).ok()?;
+     if f.metadata().ok()?.len()!=len as u64{return None}
+@@ -41,9 +44,9 @@
+     f.sync_all()?;drop(f);
+     std::fs::rename(tmp,path)
+ }
+-fn load_cached(src:&Path,path:&Path,mode:i32,stats:&mut [f64;32])->Result<RecoveryKey,i32>{
++fn load_cached(width:usize,src:&Path,path:&Path,mode:i32,stats:&mut [f64;32])->Result<RecoveryKey,i32>{
+     let started=Instant::now();
+-    let spec=reference(NOTES,mode).ok_or(21)?;
++    let spec=reference(width,mode).ok_or(21)?;
+     let (size,pin,len,raw_pin,_)=spec;
+     let cached=read_pinned(path,len,raw_pin);
+     let hit=cached.is_some();
+@@ -55,7 +58,7 @@
+         reader.take((len+9) as u64).read_to_end(&mut output).map_err(|_|25)?;
+         if mode==20{unpack(&output,len).ok_or(26)?}else{output}
+     };
+-    let profile=if NOTES==8 { OpeningProfile { ladder:"beep-mask-pallas-compact:7-8~14-10",recursive_k:4,query_grinding:22,row_log:Some(16),final_log:0 } } else {PROFILE};
++    let profile=if width==8 { OpeningProfile { ladder:"beep-mask-pallas-compact:7-8~14-10",recursive_k:4,query_grinding:22,row_log:Some(16),final_log:0 } } else {PROFILE};
+     let key=HinokiKey::load_prepared(&raw,raw_pin,b"Ironwood test only recovery plus Bonsai W375 false v1",profile).map_err(|_|27)?;
+     if key.key_digest()!=spec.4{return Err(28)}
+     stats[26]=started.elapsed().as_secs_f64()*1000.;
+@@ -66,4 +69,4 @@
+     Ok(RecoveryKey{key,recipe:Default::default()})
+ }
+ 
+-include!(concat!("pins406_",env!("NOTE_COUNT"),".rs"));
++include!("pins406_2.rs");
+--- a/orchard/src/circuit/recovery/proof/joined.rs
++++ b/orchard/src/circuit/recovery/proof/joined.rs
+@@ -514,6 +514,14 @@
+     Ok(RecoveryKey { key, recipe })
+ }
+ 
++fn verify(k: &RecoveryKey, ins: &[Vec<Fp>], proof: &[u8]) -> bool {
++    halo2_proofs::plonk::hinoki::with_optimized_verifier(|| {
++        k.decode_proof(ins, proof)
++            .is_some_and(|p| k.verify_instances(ins, &p))
++    })
++}
++
++include!("cache402.rs");
+ fn public(base: &IronwoodJoinSplit<true>, pk: &[u8]) -> Vec<Fp> {
+     let pre = preimages::capture(base).unwrap();
+     let tag = blake2b_simd::Params::new()
+@@ -527,117 +535,106 @@
+         .chunks_exact(16)
+         .map(|word| Fp::from_u128(u128::from_le_bytes(word.try_into().unwrap())))
+         .collect()
+-}
+-
+-fn prove(
+-    k: &RecoveryKey,
+-    j: &Joined,
+-    ins: &[Vec<Fp>],
+-    tx: &[u8],
+-    pk: &[u8],
+-    sig: &[u8],
+-) -> Result<HinokiProof, String> {
+-    let cols = instance_refs(ins);
+-    assert!(k.check_instance(&cols));
+-    let mut w = witness_inputs(&k.recipe, &j.base, &paths(&j.base)?)?;
+-    w.extend(
+-        tx.iter()
+-            .chain(pk)
+-            .chain(sig)
+-            .flat_map(|&v| (0..8).map(move |i| v >> i & 1 != 0)),
+-    );
+-    k.key.prove_circuit_with_binary(j, &cols, &w)
+-}
+-include!("cache402.rs");
+-fn load_408(src:&Path,path:&Path,p:&Path,mode:i32,out:&mut [f64;32],expected:[u8;32])->Result<RecoveryKey,i32>{
+-    #[cfg(target_os="ios")]
+-    let pin=*include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"),"/../../Keys/prover",env!("NOTE_COUNT"),".pin"));
+-    #[cfg(not(target_os="ios"))]
+-    let pin=std::fs::read(p.with_extension("pin")).map_err(|_|56)?.try_into().map_err(|_|57)?;
+-    let n=std::fs::metadata(p).map_err(|_|58)?.len();
+-    if n>96*1024*1024{return Err(59)}
+-    let mut k=load_cached(src,path,mode,out)?;
+-    let data=read_pinned(p,n as usize,pin).ok_or(60)?;
+-    let mut bytes=data.strip_prefix(b"LAB408PK").and_then(|d|d.strip_prefix(&expected)).ok_or(61)?;
+-    let mut next=||->Result<usize,i32>{
+-        let (w,tail)=bytes.split_at_checked(4).ok_or(62)?;
+-        bytes=tail;
+-        Ok(u32::from_le_bytes(w.try_into().unwrap()) as usize)
+-    };
+-    let input_count=next()?;
+-    let count=next()?;
+-    if input_count>32_000_000 || count>100_000{return Err(63)}
+-    let hash_bytes=(0..count).map(|_|next()).collect::<Result<Vec<_>,_>>()?;
+-    let (graph_pin,graph)=bytes.split_at_checked(32).ok_or(64)?;
+-    k.key.attach_forward_package(graph,graph_pin.try_into().unwrap(),expected).map_err(|_|65)?;
+-    k.recipe=binary::Recipe{input_count,hash_bytes};
+-    out[29]=n as f64;
+-    Ok(k)
+ }
+ 
+-/// Construct the public inputs and proofs on the device. The Mac checks the output.
+-pub fn prove_397(src:&Path,path:&Path,mode:i32)->Result<[f64;32],i32>{
+-    use halo2_proofs::plonk::hinoki::{derived_mode,policy,projection_benchmark};
+-    policy(0);
+-    derived_mode(false,false);
+-    let mut out=[0.;32];
+-    let expected=reference(NOTES,mode).ok_or(21)?.4;
+-    let trace=path.with_file_name(alloc::format!("phone416-{NOTES}.csv"));
+-    let mut log=std::fs::File::create(trace).map_err(|_|40)?;
+-    macro_rules! record {
+-        ($($arg:tt)*)=>{writeln!(log,$($arg)*).map_err(|_|41)?};
++/// Checks one phone proof against the Nano test public key and intended 2x2 inputs.
++pub fn verify_397(width:usize,mut data:&[u8],src:&Path,path:&Path,mode:i32)->Result<[f64;32],i32>{
++    use halo2_proofs::plonk::hinoki::{derived_mode, policy, projection_benchmark};
++    fn read<'a>(s: &mut &'a [u8], n: usize) -> Result<&'a [u8], i32> {
++        let (head, tail) = s.split_at_checked(n).ok_or(1)?;
++        *s = tail;
++        Ok(head)
+     }
+-    record!("start,{NOTES},416");
+-    let (raw,mut instance)=join_split_fixture();
+-    let j=Joined{base:raw.with_blake2b::<true>()};
+-    let pkg=src.with_file_name(alloc::format!("prover{NOTES}.bin"));
+-    let mut slot=None;
+-    let start=Instant::now();
+-    let initial=meter::live();
+-    let setup=meter::transient_bytes(||slot=Some(load_408(src,path,&pkg,mode,&mut out,expected)));
+-    out[0]=start.elapsed().as_secs_f64()*1000.;
+-    out[1]=(setup+initial) as f64/1048576.;
+-    let k=slot.ok_or(29)??;
+-    projection_benchmark(1, false);
+-    if k.key_digest()!=expected{return Err(3)}
+-    record!("setup,{:.6},{:.4},{:02x?}",out[0],out[1],expected);
+-    record!("cache,{},{},{:.4},{:.4}",out[20],out[29],out[26],out[22]);
+-    let input = path.with_file_name("ledger416.bin");
+-    let record_bytes = std::fs::read(&input).map_err(|_|48)?;
+-    std::fs::remove_file(&input).map_err(|_|49)?;
+-    if NOTES != 2 || record_bytes.len() != 68 + Candidate::W375.signature_size() { return Err(42) }
+-    let (pk, rest) = record_bytes.split_at(36);
+-    let (tx,sig) = rest.split_at(32);
+-    if tx != [0x5a; 32] {return Err(50)}
+-    let tag = public(&j.base,pk);
+-    instance.sighash=tx.try_into().unwrap();
+-    let mut ins=instance.to_halo2_instance();
+-    let before=meter::live();
+-    let mut proof=None;
+-    let tick=Instant::now();
+-    let extra=meter::transient_bytes(||{
+-        ins[SIGHASH_COLUMN].extend_from_slice(&tag);
+-        proof=Some(prove(&k,&j,&ins,tx,pk,sig).map(|p|p.to_bytes()));
++    fn length(s: &mut &[u8]) -> Result<usize, i32> {
++        Ok(u32::from_le_bytes(read(s, 4)?.try_into().unwrap()) as usize)
++    }
++    let digest = read(&mut data, 32)?;
++    let mut corpus = Vec::new();
++    for group in 0..1 {
++        if group == 1 && read(&mut data, 32)? != digest {
++            return Err(3);
++        }
++        for _ in 0..1 {
++            let count = length(&mut data)?;
++            if count != INSTANCE_COLUMNS {
++                return Err(1);
++            }
++            let mut inputs = Vec::new();
++            for _ in 0..count {
++                let mut col = Vec::new();
++                let n = length(&mut data)?;
++                if n > 1024 {
++                    return Err(1);
++                }
++                for _ in 0..n {
++                    col.push(
++                        Option::<Fp>::from(Fp::from_repr(read(&mut data, 32)?.try_into().unwrap()))
++                            .ok_or(1)?,
++                    );
++                }
++                inputs.push(col);
++            }
++            let n = length(&mut data)?;
++            if n < 2 {
++                return Err(1);
++            }
++            corpus.push((inputs, read(&mut data, n)?));
++        }
++    }
++    if !data.is_empty() {
++        return Err(1);
++    }
++    policy(0);
++    derived_mode(false, false);
++    projection_benchmark(0, false);
++    let mut out=[0.;32];
++    let expected=reference(width,mode).ok_or(21)?.4;
++    if digest!=expected{return Err(3)}
++    let mut active=ACTIVE.lock().map_err(|_|30)?;
++    let start=Instant::now();
++    let mut rc=Ok(());
++    let setup=meter::transient_bytes(||{
++        if active.is_some(){out[20]=3.;return;}
++        let res=load_cached(width,src,path,mode,&mut out);
++        match res{Ok(k)=>*active=Some(k),Err(e)=>rc=Err(e)}
+     });
+-    let ms=tick.elapsed().as_secs_f64()*1000.;
+-    let p=proof.ok_or(43)?.map_err(|_|44)?;
+-    out[24]=start.elapsed().as_secs_f64()*1000.;
+-    record!("prove,2048,0,{ms:.6},{},{:.4}",p.len(),(before+extra) as f64/1048576.);
+-    out[10]=NOTES as f64;
+-    out[12]=1.;
++    rc?;
++    let k=active.as_ref().ok_or(29)?;
++    if k.key_digest()!=expected{return Err(3)}
++    out[0]=start.elapsed().as_secs_f64()*1000.;
++    out[1]=setup as f64/1048576.;
+     out[25]=meter::live() as f64/1048576.;
+-    out[27]=ms;
+-    drop(k);
+-    let mut file=expected.to_vec();
+-    file.extend_from_slice(&(ins.len() as u32).to_le_bytes());
+-    for col in ins {
+-        file.extend_from_slice(&(col.len() as u32).to_le_bytes());
+-        for x in col {file.extend_from_slice(&x.to_repr());}
++    projection_benchmark(1, false);
++    out[12] = 1.;
++    let (ins, proof) = &corpus[0];
++    let pk = std::fs::read("results/ledger.pub").map_err(|_|61)?;
++    if pk.len()!=36 || width!=2 {return Err(62)}
++    let (raw,mut instance) = join_split_fixture();
++    let base=raw.with_blake2b::<true>();
++    instance.sighash = [0x5a;32];
++    let mut intended=instance.to_halo2_instance();
++    intended[SIGHASH_COLUMN].extend(public(&base,&pk));
++    if *ins != intended {return Err(63)}
++    for round in 0..7 {
++        let tick=Instant::now();
++        if !verify(k,&intended,proof) { return Err(4) }
++        let elapsed=tick.elapsed().as_secs_f64()*1000.;
++        let projection=halo2_proofs::plonk::hinoki::projection_ns() as f64/1e6;
++        if round == 0 { out[4]=elapsed; }
++        println!("round,{round},{elapsed:.6},{projection:.6},{:.6},{:.6},{}",out[0],out[26],out[20]);
+     }
+-    file.extend_from_slice(&(p.len() as u32).to_le_bytes());
+-    file.extend_from_slice(&p);
+-    persist(&path.with_file_name("proof416.bin"),&file).map_err(|_|47)?;
+-    out[30]=file.len() as f64;
+-    record!("complete,{NOTES},1,0");
++    let mut bad=proof.to_vec();
++    *bad.last_mut().unwrap()^=1;
++    let mut other_digest=intended.clone();
++    other_digest[SIGHASH_COLUMN][0]+=Fp::ONE;
++    let mut other_pk=pk.clone();
++    other_pk[0]^=1;
++    let mut other_key=instance.to_halo2_instance();
++    other_key[SIGHASH_COLUMN].extend(public(&base,&other_pk));
++    if verify(k,&intended,&bad) || verify(k,&intended,&proof[..proof.len()-1]) ||
++       verify(k,&other_digest,proof) || verify(k,&other_key,proof) {return Err(5)}
++    out[10]=width as f64;
++    out[23]=4.;
++    out[30]=proof.len() as f64;
+     Ok(out)
+ }
+--- a/src/lib.rs
++++ /dev/null
+@@ -1,16 +0,0 @@
+-use std::ffi::{CStr,c_char};
+-/// # Safety
+-/// Both input paths must be NUL terminated UTF-8. Output has space for 32 doubles.
+-#[no_mangle]
+-pub unsafe extern "C" fn vizor416_prove(src:*const c_char,cache:*const c_char,mode:i32,out:*mut f64)->i32{
+-    if src.is_null()||cache.is_null()||out.is_null(){return -1;}
+-    let (Ok(s),Ok(c))=(CStr::from_ptr(src).to_str(),CStr::from_ptr(cache).to_str()) else {return -1;};
+-    let (s,c)=(std::path::PathBuf::from(s),std::path::PathBuf::from(c));
+-    let child=std::thread::Builder::new().stack_size(16*1024*1024)
+-        .spawn(move||orchard::circuit::prove_397(&s,&c,mode));
+-    match child.ok().and_then(|c|c.join().ok()){
+-        Some(Ok(v))=>{std::ptr::copy_nonoverlapping(v.as_ptr(),out,32);0}
+-        Some(Err(e))=>e,
+-        None=>-2,
+-    }
+-}
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,11 +1,14 @@
+-use std::path::Path;
++use std::{fs,path::Path};
+ fn main(){
+-    std::thread::Builder::new().stack_size(16<<20).spawn(run).unwrap().join().unwrap();
++    std::thread::Builder::new().stack_size(16<<20).spawn(check).unwrap().join().unwrap();
+ }
+-fn run(){
+-    let n=env!("NOTE_COUNT");
+-    let src=format!("Keys/key{n}-20.bin");
+-    let path=format!("host-cache/key{n}.bin");
+-    let v=orchard::circuit::prove_397(Path::new(&src),Path::new(&path),20).expect("local test proof");
+-    println!("setup_ms {:.3}, first_ms {:.3}, warm_ms {:.3}",v[0],v[24],v[27]);
++fn check(){
++    let n=std::env::args().nth(2).unwrap();
++    let file=std::env::args().nth(1).unwrap();
++    let data=fs::read(file).unwrap();
++    let path=format!("host-cache/verifier{n}.bin");
++    let key=format!("Keys/key{n}-20.bin");
++    let out=orchard::circuit::verify_397(n.parse().unwrap(),&data,Path::new(&key),Path::new(&path),20).expect("independent verifier");
++    assert_eq!((out[10],out[12],out[23]),(2.,1.,4.));
++    println!("2x2 accepted=1 matched=all_public_inputs rejected=changed_proof,truncated_proof,changed_digest,changed_key_tag workers=1 setup_ms={:.3} verify_ms={:.3} proof_bytes={}",out[0],out[4],out[30]);
+ }

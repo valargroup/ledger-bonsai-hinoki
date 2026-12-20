@@ -1,5 +1,12 @@
 # Bonsai inside Hinoki
 
+## W375 on a Nano S Plus and iPhone
+
+[Run W375 and see the W366 comparison](w375/README.md). The pruned Nano test
+app signed a synthetic digest in **7.15 s**. An iPhone 16e generated two
+2×2 proofs and the Mac verified both. The two signer modes use the same
+verifying key. The other experiments below use earlier profiles.
+
 ## 2×2 benchmark
 
 [Bonsai 397 inside a full Recovery proof](integrated/README.md) verified in **142 ms** on one M4 Max worker, down from **246 ms**. The prepared verifier retained **127 MiB**, down from **397 MiB**. [Measurements and controls](data/hinoki-397/README.md) use synthetic signatures generated on the host. A [busier replay](data/hinoki-397/replay/summary.csv) measured 492 ms and 351 ms respectively for the baseline and optimized verifier.
