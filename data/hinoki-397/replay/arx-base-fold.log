@@ -1,0 +1,31 @@
+running 1 test
+test circuit::recovery::proof::joined::compare_derived ... single,2,multicore_off,projection_workers=1
+hashes,false,339,58
+parts base=1301396 signature=7049704 registration=31251
+layout,10849449,8382351,86147,17
+capacity,17,86147,674,2032,1926,2048
+digest,joint,[b5, 41, c1, a0, db, fb, c5, 8a, a6, b4, 52, 8a, 16, 26, 04, ce, dc, 28, 83, a3, 3a, 4e, d9, 61, 8d, 8c, 63, f9, 0a, af, 98, 16]
+size,joint,2,16,10849449,8382351,86147,131072,1117016923
+prove,joint,0,2325.568041,81344
+prove,joint,1,2193.118666,81632
+prove,joint,2,2378.489000,81824
+prove,joint,3,2070.661042,81312
+prove,joint,4,2237.413458,81920
+prove,joint,5,2187.349333,81536
+rejected_nonzero_forced,2
+specialized,6072821
+plan blocks=617 unique_pages=83969 code_bytes=94327932 imports=414505 levels=100 gates=8044587 derived=13919996 build_ms=1009.70
+cache,joint,110000864,1010.6643
+checks,joint,1,ok
+verify,joint,1,trimmed,1,346.969292,215499750
+scratch,joint,1,trimmed,1,153189788
+verify,joint,1,trimmed,2,350.812416,220797958
+scratch,joint,1,trimmed,2,153189980
+verify,joint,1,trimmed,3,370.099208,227560542
+scratch,joint,1,trimmed,3,153189468
+verify,joint,1,trimmed,4,380.195125,242777792
+verify,joint,1,trimmed,5,350.392917,210359250
+heap,joint,612202830,112233968,110000864,588572892,133630802
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 213 filtered out; finished in 43.92s

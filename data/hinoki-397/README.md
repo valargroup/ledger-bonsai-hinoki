@@ -22,3 +22,11 @@ The first combined run verified in **142 ms** on a shared M4 Max. The repeat mea
 The 10,708-byte signature uses heights 14 and 8, base 2, a digit sum of 99, 16 FORS trees of height 11, six forced bits and a 20-byte node. The compact WOTS digit hash uses 58 input bytes. The test checks 339 BLAKE2s and 58 BLAKE2b compressions per signature. Synthetic inputs use 2¹¹ active top leaves. Signing time and key lifetime are outside this experiment.
 
 [Reproduce these measurements](../../integrated/README.md)
+
+## Fresh build under load
+
+The [separate replay](replay/summary.csv) used Rust 1.98.1, the pinned archives and the default two variants. The [baseline](replay/base.log) and [combined](replay/arx-base-fold.log) runs reproduced the original key digests, layout counts, retained heap and proof checks. The host was busier. Verification medians were 492 and 351 ms, while proving medians were 1,665 and 2,193 ms. Proving was slower with the optimization in this replay. Treat latency as sensitive to contention and run order. The replay is excluded from the original 13 rows.
+
+```sh
+perl integrated/summarize.pl data/hinoki-397/replay base arx-base-fold | diff -u data/hinoki-397/replay/summary.csv -
+```
